@@ -491,6 +491,9 @@ class Explorer(ExplorerUI):
                 self.result = self.frames[t]
                 self.row = self._cycle_key = None
                 force = True
+            # A click can disable Compute before a transient axis change has
+            # hidden the panel. Returning to the same frame must restore it.
+            if self.worker is None and not self.compute.isEnabled():
                 self._ready()
             with QSignalBlocker(self.frame):
                 self.frame.setValue(t)

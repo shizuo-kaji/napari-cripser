@@ -449,6 +449,59 @@ def test_missing_movie_frame_and_axis_order(dock, qtbot):
     assert dock.compute.isEnabled()
 
 
+def test_compute_during_quick_time_axis_change(dock, qtbot):
+    v = dock.viewer
+    v.add_image(np.zeros((4, 10, 10)), rgb=False)
+    dock.scope.setCurrentIndex(1)
+    _run(dock, qtbot)
+    frames = dock.frames
+    # Run before the deferred refresh sees the missing slider. Restore the
+    # same view before the timer fires, without ever hiding the movie panel.
+    v.dims.ndisplay = 3
+    dock._run()
+    assert dock.worker is None and dock.frames is frames
+    assert not dock.compute.isEnabled()
+    v.dims.ndisplay = 2
+    qtbot.waitUntil(dock.compute.isEnabled)
+    assert dock.frames is frames and not dock.movie.isHidden()
+
+
+def test_outside_short_movie_while_computing(dock, qtbot, monkeypatch):
+    v = dock.viewer
+    v.add_image(np.zeros((12, 10, 10)), rgb=False)
+    v.add_image(np.ones((4, 10, 10)), rgb=False)
+    dock.scope.setCurrentIndex(1)
+    v.dims.set_point(0, 9)
+    assert not dock.compute.isEnabled() and "axis 0 slider" in dock.info.text()
+
+    # A second, longer layer also lets the user scroll past the last frame
+    # while the short layer is being analyzed.
+    started, finish = Event(), Event()
+    analyze = _analysis._analyze_one
+
+    def delayed(*args):
+        started.set()
+        assert finish.wait(10)
+        return analyze(*args)
+
+    monkeypatch.setattr(_analysis, "_analyze_one", delayed)
+    v.dims.set_point(0, 1)
+    dock.compute.click()
+    try:
+        qtbot.waitUntil(started.is_set)
+        v.dims.set_point(0, 9)
+    finally:
+        finish.set()
+    qtbot.waitUntil(lambda: dock.worker is None)
+    assert dock.results.isHidden() and dock.movie.isHidden()
+    assert not dock.compute.isEnabled() and "axis 0 slider" in dock.info.text()
+    frames = dock.frames
+    v.dims.set_point(0, 3)
+    qtbot.waitUntil(dock.compute.isEnabled)
+    assert dock.frames is frames and dock.result.frame == 3
+    assert not dock.results.isHidden() and not dock.movie.isHidden()
+
+
 def test_t_corners_do_not_shift_sliders_after_permuting_axes(dock, qtbot):
     v = dock.viewer
     data = np.zeros((5, 6, 7, 9), dtype=np.uint8)
