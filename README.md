@@ -13,14 +13,15 @@ This plugin is in development. From a clone of this repository, use a Python
 3.11+ environment with napari and a Qt binding installed.
 
 ```sh
-python -m pip install .
-python -m napari
+python -X utf8 -m pip install .
+python -X utf8 -m napari -w napari-cripser
 ```
 
 For a fresh environment, install `"napari[pyqt6]"` or `"napari[pyside6]"`
 with pip first. Use a single Qt binding in each environment.
 
-Open **Plugins → CubicalRipser Explorer**. Both examples work offline.
+If napari is already running, restart it after installation and open
+**Plugins → CubicalRipser Explorer**. Both examples work offline.
 
 * **Try Same Dice** opens three probability maps and analyzes the last one.
   Choose a different map in the dock and click **Compute PH**. At a probability
@@ -88,9 +89,9 @@ run **Compute PH** again.
 With a Qt binding installed, run the following from the repository root.
 
 ```sh
-python -m pip install -e ".[test]"
-npe2 validate napari-cripser
-python -m pytest -q
+python -X utf8 -m pip install -e ".[test]"
+python -X utf8 -m npe2 validate napari-cripser
+python -X utf8 -m pytest -q
 ```
 
 The tests exercise the installed manifest, both samples, Qt workers,
