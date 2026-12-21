@@ -14,6 +14,7 @@ class Timeline(QWidget):
     def __init__(self):
         super().__init__()
         self.setFixedHeight(51)
+        self.setContentsMargins(6, 0, 6, 0)
         self.setToolTip(
             "Click to jump to a frame. Counts use all intervals before spatial or lifetime filters."
         )
@@ -37,8 +38,12 @@ class Timeline(QWidget):
         self.update()
         return self.counts[frame]
 
+    def set_plot_margins(self, left, right):
+        self.setContentsMargins(left, 0, right, 0)
+
     def mousePressEvent(self, event):
-        fraction = (event.pos().x() - 6) / max(1, self.width() - 12)
+        area = self.contentsRect()
+        fraction = (event.pos().x() - area.left()) / max(1, area.width())
         if self.counts:
             self.picked.emit(round(float(np.clip(fraction, 0, 1)) * (len(self.counts) - 1)))
 
@@ -49,9 +54,12 @@ class Timeline(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillRect(self.rect(), QColor("#19232e"))
         peak = max(1, max(self.counts))
-        step = (self.width() - 12) / max(1, len(self.counts) - 1)
+        area = self.contentsRect()
+        step = area.width() / max(1, len(self.counts) - 1)
         points = [
-            QPointF(6 + i * step, self.height() - 7 - value / peak * (self.height() - 14))
+            QPointF(
+                area.left() + i * step, self.height() - 7 - value / peak * (self.height() - 14)
+            )
             for i, value in enumerate(self.counts)
         ]
         painter.setPen(QPen(QColor("#49d9c4"), 2))

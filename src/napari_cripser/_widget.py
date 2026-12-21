@@ -99,11 +99,24 @@ class Explorer(ExplorerUI):
                 (events.selected_label, self._label_changed),
                 (events.paint, self._invalidate),
                 (events.labels_update, self._invalidate),
+                (events.set_data, self._check_label_history),
             ):
                 if enabled:
                     event.connect(callback)
                 else:
                     event.disconnect(callback)
+
+    def _history_position(self):
+        # napari 0.10.1 refreshes a Labels layer on undo/redo without emitting
+        # a paint event. Only compare history lengths, never copy layer data.
+        return tuple(
+            len(getattr(self.image, key, ())) for key in ("_undo_history", "_redo_history")
+        )
+
+    def _check_label_history(self, event=None):
+        # A normal change of slice also emits set_data and preserves the history.
+        if self._accept_result and self._history_position() != self._history_at_run:
+            self._invalidate()
 
     def _label_changed(self, event=None):
         self.label_id.setText(str(self.image.selected_label))
@@ -208,6 +221,10 @@ class Explorer(ExplorerUI):
             for layer in self._images:
                 if self._sample_score(layer) is not None:
                     layer.visible = layer == self.image
+        if self.image is not None and self.image.metadata.get("cripser_same_counts"):
+            for layer in self._images:
+                if layer.metadata.get("cripser_same_counts"):
+                    set_visible(layer, layer == self.image)
         labels = isinstance(self.image, Labels)
         self.label_panel.setVisible(labels)
         rank = self.image.ndim if self.image is not None else 2
@@ -295,6 +312,7 @@ class Explorer(ExplorerUI):
         self.diagram.groups = None
         self.filtered = self._cycle_key = None
         self.timeline.set_dimension((), 0)
+        self.barcode.reset()
         self.betti.clear()
         self.interval.clear()
         with QSignalBlocker(self.candidates), QSignalBlocker(self.cycle_choices):
@@ -312,6 +330,10 @@ class Explorer(ExplorerUI):
     def _ready(self):
         self.compute.setEnabled(False)
         self.demo.setEnabled(self.worker is None)
+        if self.barcode.worker is not None:
+            self.demo.setEnabled(False)
+            self.info.setText("Waiting for the zigzag computation to finish.")
+            return
         self.stop_movie.setVisible(bool(self._movie_length and self._accept_result))
         self.compute.setText("Computing…" if self.worker is not None else "Compute PH")
         if self.worker is not None:
@@ -363,6 +385,7 @@ class Explorer(ExplorerUI):
             return
         options = self._options()
         self._invalidate()
+        self._history_at_run = self._history_position()
         self._accept_result = True
         self._movie_length = len(self.image.data) if options.by_frame else 0
         self.worker = create_worker(
@@ -721,6 +744,13 @@ class Explorer(ExplorerUI):
     def _highlight(self):
         if self.frames is not None:
             count = self.timeline.at(self.level, self.result.frame)
+            self.barcode.sync(
+                self.image.data,
+                self.frames,
+                self.level,
+                self.dimension.currentIndex(),
+                self.result.frame,
+            )
             label = f"β{self.dimension.currentIndex()} = {count:,}"
             if not len(self.result.pairs) and self.result.options.label is not None:
                 label = "Label absent"

@@ -17,10 +17,22 @@ contributions:
     - id: napari-cripser.cavities
       title: Load a time series of small 3D volumes
       python_name: napari_cripser._samples:cavities
+    - id: napari-cripser.same_counts
+      title: Compare persistent and replaced holes
+      python_name: napari_cripser._zigzag:same_counts
+    - id: napari-cripser.real_vessels
+      title: Explore a retinal image and an editable vessel mask
+      python_name: napari_cripser._real_sample:real_vessels
   widgets:
     - command: napari-cripser.explorer
       display_name: CubicalRipser Explorer
   sample_data:
+    - command: napari-cripser.real_vessels
+      key: real-vessels
+      display_name: Retinal vessels (image + labels)
+    - command: napari-cripser.same_counts
+      key: same-counts
+      display_name: Same counts, different histories
     - command: napari-cripser.same_dice
       key: same-dice
       display_name: Same Dice, different hole lifetimes

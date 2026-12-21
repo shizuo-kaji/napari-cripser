@@ -2,11 +2,15 @@
 
 Click a persistence diagram point to locate the pixels or voxels where a
 component, loop or cavity appears and disappears. Inspect a representative
-cycle, filter by location or follow the number of holes in a movie. The
+cycle, filter by location or compare loop counts with zigzag barcodes. The
 plugin runs [CubicalRipser](https://shizuo-kaji.github.io/CubicalRipser/)
 inside [napari](https://napari.org/).
 
-![In frame 3 of the Labels movie, three loops are alive at distance zero. The yellow line shows a generator at birth.](docs/series.png)
+**Can one pixel close a loop?** [Watch the 60-second demo](docs/retina.mp4)
+or [follow the steps](docs/real-image.md) to find a diagonal contact in a
+vessel mask, edit the label and check the result.
+
+![A yellow cycle follows the loop in a retinal vessel mask with diagonal connectivity.](docs/retina.png)
 
 ## Run locally
 
@@ -22,7 +26,7 @@ python -X utf8 -m napari -w napari-cripser
 If napari was already running, restart it and open **Plugins → CubicalRipser
 Explorer**.
 
-## Four offline examples
+## Six offline examples
 
 **Try Same Dice** opens three probability maps and analyzes the last one.
 Switch maps in the dock and click **Compute PH**. At a probability cutoff
@@ -35,6 +39,8 @@ In **File → Open Sample → CubicalRipser Explorer**, try the other examples.
 
 | Sample | What to do | What to look for |
 | --- | --- | --- |
+| [Retinal vessels (image + labels)](docs/real-image.md) | Compare **T** and **V** on the mask. Use the contrast image to locate the longest loop's birth. | Painting one pixel at (81, 30) changes the V loop count from 0 to 1. |
+| [Same counts, different histories](#compare-two-movies-with-one-hole-per-frame) | For each movie click **Compute PH**, then **Compute zigzag**. | Both counts stay at 1. One movie gives one bar, the other gives two. |
 | Changing holes (Labels movie) | Use label 1, **Signed distance**, **Time · axis 0** and **Compute cycles**. Click **Compute PH**. | At `t = 0`, β₁ runs through 0, 1, 2, 3, 2, 1, 0. Click the graph to change frames. |
 | Two loops, one diagram point | Enable **Compute cycles**, run and use the arrows below the diagram. Then check **Birth cycle**. | Both loops have interval `[0, 1)`. Compare the two endpoint pairs and the two generators separately. |
 | Changing cavities (4D) | Use **Dark first** and **V**. Run in time mode and choose H₂. Run again in **Full 4D** and choose H₃. | At `t = 2`, the five volumes contain 0, 1, 2, 1, 0 cavities. The single 4D complex has intervals `[0, 4)` and `[0, 3)`. |
@@ -93,6 +99,37 @@ and a hidden mask. If every frame is missing it, the dock asks for another ID.
   The count beside the diagram uses the current filters. These counts do not
   track individual features across frames.
 
+![In frame 3 of the Labels movie, three loops are alive at distance zero. The yellow line shows a generator at birth.](docs/series.png)
+
+### Compare two movies with one hole per frame
+
+Open **Same counts, different histories**. Keep **Binary label**, ID **1**
+and **Time · axis 0**. Click **Compute PH** and then **Compute zigzag**
+with **Union** at `t = 0.5`. Switch between the two layers in the dock
+and repeat. Both β₁ graphs are flat.
+
+| Movie | What changes between frames 1 and 2 | H₁ time bars with Union |
+| --- | --- | --- |
+| Persistent hole | The hole stays in place. | [0, 3] |
+| Replaced hole | The left hole fills and a new hole opens on the right. | [0, 1] and [2, 3] |
+
+![The orange line marks frame 2. The count stays at one, but the first bar ended at frame 1 and the second begins at frame 2.](docs/zigzag.png)
+
+[Zigzag persistence](https://shizuo-kaji.github.io/CubicalRipser/zigzag.html)
+connects consecutive cubical complexes through their union or intersection
+at a fixed threshold. Each bar includes its **first and last positions**.
+Integers represent frames. Half steps represent the connecting complexes.
+Try **Intersection** on **Replaced hole**. Both holes exist in the
+intersection, giving bars [0, 1.5] and [1.5, 3]. The result describes
+topological continuity under the chosen connection. It cannot identify
+a moving object.
+
+Click a bar to visit the nearest frame on it. Click its label to jump to
+the first frame. A purple dot marks a half step. Some bars exist only
+between frames. Scroll for more bars, longest first. Changing the threshold
+or connection clears the result. Compute again to update it. Spatial and
+lifetime filters leave the time bars unchanged.
+
 ### Filter by location
 
 Click **Draw ROI** in a 2D view and drag a rectangle on the image, or select
@@ -139,6 +176,11 @@ a blank input level. Birth and death use filtration values. The `*_level`
 columns convert them back to the input scale for images. Label exports
 include the chosen ID and any explicit spacings.
 
+The **CSV** button next to **Compute zigzag** exports the selected dimension
+in the original `compute_zigzag` row order. The file includes both endpoint
+positions, the connection, threshold and endpoint coordinates. The first and
+last frame columns are empty for a bar that exists only between frames.
+
 ## Resource use
 
 The background worker needs a float64 input buffer plus memory for PH and
@@ -154,6 +196,9 @@ movie run after the current frame and discards the incomplete series.
 Changing the input or closing the dock also discards pending results. A
 single PH computation runs to completion. Avoid writing to the input buffer
 during computation. After editing array data in place from Python, compute again.
+Zigzag also runs to completion. It allocates a Boolean mask for the whole
+movie and extra memory for the reduction. Start with a small or cropped
+movie, especially for noisy volumes.
 
 ## Development
 
@@ -168,3 +213,12 @@ python -X utf8 -m pytest -q
 The tests exercise the installed plugin, samples, Qt workers, numerical
 agreement with CubicalRipser, cycle sections, layer transforms and CSV.
 Use `xvfb-run -a python -X utf8 -m pytest -q` on headless Linux with OpenGL.
+
+See the [release checklist](docs/release.md) for a private installation
+trial and the separate steps for a first public release.
+
+## License
+
+The plugin code uses the [MIT license](LICENSE). The
+[retinal photograph](docs/real-image.md#source-and-rights) by Mikael
+Häggström is CC0. CubicalRipser and other dependencies retain their own licenses.

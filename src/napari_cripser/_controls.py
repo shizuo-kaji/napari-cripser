@@ -19,6 +19,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from ._barcode import BarcodePanel
 from ._diagram import Diagram
 from ._layers import (
     BIRTH_COLOR,
@@ -170,6 +171,11 @@ class ExplorerUI(QScrollArea):
         self.timeline = Timeline()
         self.timeline.picked.connect(self._jump_frame)
         movie_panel.addWidget(self.timeline)
+        self.barcode = BarcodePanel()
+        self.barcode.bars.plot_margins.connect(self.timeline.set_plot_margins)
+        self.barcode.bars.picked.connect(self._jump_frame)
+        self.barcode.busy_changed.connect(self._ready)
+        movie_panel.addWidget(self.barcode)
         self.movie.hide()
         panel.addWidget(self.movie)
         self.results = QWidget()
