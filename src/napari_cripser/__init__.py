@@ -1,0 +1,1 @@
+"""CubicalRipser Explorer for napari."""

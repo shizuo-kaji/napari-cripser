@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "napari-cripser"
+version = "0.1.0.dev0"
+description = "Explore persistence diagrams and their birth and death locations in napari."
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: napari",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+dependencies = [
+    "cripser>=0.1.0",
+    "matplotlib>=3.8",
+    "napari>=0.10.1",
+    "numpy>=1.25",
+    "qtpy>=2.4",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-qt>=4.4"]
+
+[project.entry-points."napari.manifest"]
+napari-cripser = "napari_cripser:napari.yaml"
+
+[project.urls]
+Repository = "https://github.com/shizuo-kaji/napari-cripser"
+Issues = "https://github.com/shizuo-kaji/napari-cripser/issues"
+CubicalRipser = "https://shizuo-kaji.github.io/CubicalRipser/"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/napari_cripser"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

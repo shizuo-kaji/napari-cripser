@@ -1,0 +1,61 @@
+name: Plugin tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    name: ${{ matrix.os }} / ${{ matrix.python }} / ${{ matrix.qt }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+            qt: pyside6
+            pins: "napari==0.10.1 cripser==0.1.0"
+          - os: macos-latest
+            python: "3.12"
+            qt: pyqt6
+          - os: windows-latest
+            python: "3.13"
+            qt: pyqt6
+    env:
+      QT_API: ${{ matrix.qt }}
+      NAPARI_ENSURE_PLUGIN_MAIN_THREAD: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install headless display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1 libegl1 libopengl0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-xinerama0
+      - name: Build and install from the wheel
+        shell: bash
+        run: |
+          python -X utf8 -m pip install build
+          python -X utf8 -m build
+          python -X utf8 -m pip install dist/*.whl "napari[${{ matrix.qt }}]" ${{ matrix.pins }} pytest pytest-qt
+          python -X utf8 -m pip check
+          npe2 validate napari-cripser
+      - name: Run the installed plugin tests
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a python -I -X utf8 -m pytest -q
+          else
+            python -I -X utf8 -m pytest -q
+          fi

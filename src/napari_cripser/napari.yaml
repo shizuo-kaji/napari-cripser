@@ -1,0 +1,23 @@
+name: napari-cripser
+display_name: CubicalRipser Explorer
+contributions:
+  commands:
+    - id: napari-cripser.explorer
+      title: Explore persistent homology
+      python_name: napari_cripser._widget:Explorer
+    - id: napari-cripser.same_dice
+      title: Load three probability maps with the same Dice score
+      python_name: napari_cripser._samples:same_dice
+    - id: napari-cripser.two_loops
+      title: Load two loops with the same lifetime
+      python_name: napari_cripser._samples:two_loops
+  widgets:
+    - command: napari-cripser.explorer
+      display_name: CubicalRipser Explorer
+  sample_data:
+    - command: napari-cripser.same_dice
+      key: same-dice
+      display_name: Same Dice, different hole lifetimes
+    - command: napari-cripser.two_loops
+      key: two-loops
+      display_name: Two loops, one diagram point
