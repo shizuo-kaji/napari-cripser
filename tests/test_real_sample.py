@@ -69,17 +69,31 @@ def test_open_and_paint_retina(make_napari_viewer, qtbot):
     dock.sources.setCurrentIndex(0)
     assert dock.image is image
     compute()
+    dock.minimum.setText("40")
+    dock.minimum.editingFinished.emit()
+    assert dock.min_life == 40 and len(dock.filtered) == 1
     row, col = dock.result.creators[dock.row].astype(int)
     assert (row, col) == (81, 30)
+    dock.level_edit.setText("-12")
+    dock.level_edit.editingFinished.emit()
+    assert not dock.overlays.mask.data[row, col]
+    dock.at_value[0].click()
+    assert dock.level == image.data[row, col]
+    assert dock.overlays.mask.data[row, col]
 
     dock.sources.setCurrentIndex(1)
     dock.construction.setCurrentIndex(0)
+    dock.representatives.setChecked(True)
+    viewer.layers.selection.active = labels
     before = labels.data.copy()
     labels.brush_size = 1
     labels.paint((row, col), 1)
     assert np.count_nonzero(before != labels.data) == 1
     compute()
+    # A lifetime of 40 on the contrast image would hide every binary loop.
+    assert dock.min_life == 0 and dock.minimum.text() == "0"
     assert dock.result.construction == "V" and len(dock.filtered) == 1
+    assert dock.overlays.wire.visible
     labels.undo()
     qtbot.waitUntil(lambda: dock.result is None)
     np.testing.assert_array_equal(labels.data, before)
@@ -88,5 +102,7 @@ def test_open_and_paint_retina(make_napari_viewer, qtbot):
     labels.redo()
     qtbot.waitUntil(lambda: dock.result is None)
     assert labels.data[row, col] == 1
+    compute()
+    assert len(dock.filtered) == 1 and dock.overlays.wire.visible
     viewer.window.remove_dock_widget(container)
     assert list(viewer.layers) == [image, labels]
