@@ -40,3 +40,42 @@ def two_loops():
     # A flat minimum keeps the digitized ring connected. The center fills last.
     image = np.clip((np.abs(radius - 18) - 1) / 17, 0, 1)
     return [(image, {"name": "Two loops", "rgb": False}, "image")]
+
+
+def changing_labels():
+    """Seven frames with zero, one, two, three, two, one and zero holes."""
+    y, x = np.ogrid[-24:25, -44:45]
+    labels = np.zeros((7, 49, 89), dtype=np.uint8)
+    for t, count in enumerate((0, 1, 2, 3, 2, 1, 0)):
+        labels[t, 4:-4, 4:-4] = 1
+        for i in range(count):
+            labels[t, (x - (i - 1) * 23) ** 2 + y**2 <= (9 - 2 * i) ** 2] = 0
+        labels[t, :3, 8:12] = 2
+    return [
+        (
+            labels,
+            {
+                "name": "Changing labels",
+                "axis_labels": ("time", "y", "x"),
+                "metadata": {"cripser_time": True},
+            },
+            "labels",
+        )
+    ]
+
+
+def cavities():
+    """Two 3D peaks close at different times in a small 4D image."""
+    z, y, x = np.ogrid[-5:6, -6:7, -12:13]
+    left = np.maximum(0, 4 - np.sqrt(z**2 + y**2 + (x + 6) ** 2))
+    right = np.maximum(0, 3 - np.sqrt(z**2 + y**2 + (x - 6) ** 2))
+    data = np.stack(
+        [np.maximum(a * left, b * right) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1), (0, 0))]
+    )
+    return [
+        (
+            data,
+            {"name": "Changing cavities", "rgb": False, "axis_labels": ("time", "z", "y", "x")},
+            "image",
+        )
+    ]

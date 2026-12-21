@@ -20,6 +20,7 @@ dependencies = [
     "napari>=0.10.1",
     "numpy>=1.25",
     "qtpy>=2.4",
+    "scipy>=1.11",
 ]
 
 [project.optional-dependencies]

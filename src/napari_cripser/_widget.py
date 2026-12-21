@@ -1,93 +1,43 @@
 """Interactive CubicalRipser Explorer dock."""
 
 import numpy as np
-from napari.layers import Image
+from napari.layers import Image, Labels, Shapes
 from napari.qt.threading import create_worker
-from qtpy.QtCore import QAbstractListModel, QEvent, QSignalBlocker, QSize, Qt, QTimer
-from qtpy.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QFileDialog,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QScrollArea,
-    QSizePolicy,
-    QSlider,
-    QVBoxLayout,
-    QWidget,
-)
+from qtpy.QtCore import QEvent, QSignalBlocker, QTimer
+from qtpy.QtWidgets import QFileDialog
 
-from ._analysis import Groups, analyze, original_level
-from ._diagram import Diagram
+from ._analysis import (
+    Groups,
+    Options,
+    analyze,
+    combine_frames,
+    export_tables,
+    iter_frames,
+    original_level,
+)
+from ._controls import ExplorerUI, _number, _position
+from ._geometry import Rectangles
 from ._layers import (
-    BIRTH_COLOR,
-    DEATH_COLOR,
     Overlays,
+    _geometry,
     check_source,
-    current_plane,
+    current_section,
     move_to,
+    set_visible,
 )
 
 
-def _number(x):
-    return f"{x:.6g}" if np.isfinite(x) else "∞"
+def _movie_worker(data, mode, construction, options):
+    """napari checks for cancellation after each yield."""
+    frames = []
+    for frame in iter_frames(data, mode, construction, options):
+        frames.append(frame)
+        yield len(frames)
+    return combine_frames(frames)
 
 
-def _position(coords):
-    return ", ".join(str(int(x)) for x in coords) if np.all(coords >= 0) else "—"
-
-
-def _row(*widgets):
-    layout = QHBoxLayout()
-    layout.setSpacing(6)
-    for widget in widgets:
-        layout.addWidget(widget)
-    return layout
-
-
-def _selector():
-    combo = QComboBox()
-    combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-    combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-    return combo
-
-
-def _slider():
-    slider = QSlider(Qt.Horizontal)
-    slider.setRange(0, 1000)
-    return slider
-
-
-class _Candidates(QAbstractListModel):
-    """Only format visible rows, even for a highly quantized image."""
-
-    result = None
-    rows = ()
-
-    def reset(self, result, rows):
-        self.beginResetModel()
-        self.result = result
-        self.rows = rows
-        self.endResetModel()
-
-    def rowCount(self, parent=None):
-        return 0 if parent is not None and parent.isValid() else len(self.rows)
-
-    def data(self, index, role=Qt.DisplayRole):
-        if role == Qt.DisplayRole and index.isValid():
-            row = self.rows[index.row()]
-            a = _position(self.result.creators[row])
-            b = _position(self.result.destroyers[row])
-            return f"{index.row() + 1}/{len(self.rows)}   ({a}) → ({b})"
-        return None
-
-
-class Explorer(QScrollArea):
-    """Link one image and one full computation to a diagram and two overlays."""
+class Explorer(ExplorerUI):
+    """Link full-array or frame-wise persistence to the viewer and diagram."""
 
     def __init__(self, napari_viewer):
         super().__init__()
@@ -96,161 +46,22 @@ class Explorer(QScrollArea):
         self.image = self.result = self.worker = None
         self.groups = self.group = self.row = None
         self._accept_result = False
+        self._movie_length = 0
         self._closed = False
         self._images = []
+        self.frames = None
+        self.region = None
+        self._regions = []
+        self.section = ()
+        self._cycle_key = None
+        self._region_timer = QTimer(self, singleShot=True, interval=40)
+        self._region_timer.timeout.connect(self._filter)
         self._timer = QTimer(self, singleShot=True, interval=25)
         self._timer.timeout.connect(self._refresh_plane)
         self._build()
         self._listen(True)
         self._update_images()
-
-    def sizeHint(self):
-        return QSize(350, 740)
-
-    def _build(self):
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.NoFrame)
-        self.setMinimumWidth(302)
-        content = QWidget()
-        self.setWidget(content)
-        panel = QVBoxLayout(content)
-        panel.setContentsMargins(8, 8, 8, 8)
-        panel.setSpacing(7)
-
-        self.sources = _selector()
-        self.sources.setAccessibleName("Input image")
-        self.sources.currentIndexChanged.connect(self._choose_source)
-        self.demo = QPushButton("Try Same Dice")
-        self.demo.clicked.connect(self._demo)
-        panel.addLayout(_row(self.sources, self.demo))
-        self.mode = _selector()
-        for name, key in (
-            ("Dark first", "dark"),
-            ("Bright first", "bright"),
-            ("Probability", "probability"),
-        ):
-            self.mode.addItem(name, key)
-        self.mode.setAccessibleName("Order of pixel values")
-        self.mode.currentIndexChanged.connect(self._mode_changed)
-        self.construction = _selector()
-        self.construction.addItems(["V · 4 / 6 neighbors", "T · 8 / 26 neighbors"])
-        self.construction.setAccessibleName("Cubical construction")
-        self.construction.currentIndexChanged.connect(self._invalidate)
-        panel.addLayout(_row(self.mode, self.construction))
-        self.mode.setToolTip(
-            "Dark first uses f = I. Bright first uses f = −I. Probability uses f = 1 − p."
-        )
-        self.construction.setToolTip("V joins face neighbors. T also joins diagonal neighbors.")
-        self.compute = QPushButton("Compute PH")
-        self.compute.setStyleSheet(
-            "QPushButton {background:#166d92; color:white; padding:6px; font-weight:bold;}"
-            "QPushButton:hover {background:#2085ac;}"
-            "QPushButton:disabled {background:#4d5c6e; color:#c0cad9;}"
-        )
-        self.compute.clicked.connect(self._run)
-        panel.addWidget(self.compute)
-        self.info = QLabel()
-        self.info.setWordWrap(True)
-        self.info.setTextFormat(Qt.PlainText)
-        panel.addWidget(self.info)
-
-        self.results = QWidget()
-        panel.addWidget(self.results)
-        body = QVBoxLayout(self.results)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(6)
-        self.dimension = _selector()
-        self.dimension.setAccessibleName("Homology dimension")
-        self.dimension.currentIndexChanged.connect(self._dimension_changed)
-        self.on_plane = QCheckBox("Endpoint on slice")
-        self.on_plane.setToolTip(
-            "Keep pairs with either endpoint on this slice of the full volume."
-        )
-        self.on_plane.toggled.connect(self._filter)
-        self.save = QPushButton("CSV")
-        self.save.setToolTip("Export all filtered rows, including intervals not alive at t")
-        self.save.clicked.connect(self._save)
-        body.addLayout(_row(self.dimension, self.on_plane, self.save))
-
-        self.lifetime = _slider()
-        self.lifetime.setTracking(False)
-        self.lifetime.setAccessibleName("Minimum lifetime")
-        self.lifetime.valueChanged.connect(self._minimum_moved)
-        self.minimum = QLineEdit("0")
-        self.minimum.setFixedWidth(72)
-        self.minimum.setAccessibleName("Exact minimum lifetime")
-        self.minimum.editingFinished.connect(self._minimum_edited)
-        body.addLayout(_row(QLabel("Min lifetime"), self.lifetime, self.minimum))
-
-        self.diagram = Diagram()
-        self.diagram.picked.connect(self._pick)
-        body.addWidget(self.diagram, 1)
-        self.stats = QLabel()
-        self.stats.setWordWrap(True)
-        body.addWidget(self.stats)
-
-        self.threshold = _slider()
-        self.threshold.setAccessibleName("Filtration threshold")
-        self.threshold.valueChanged.connect(self._level_moved)
-        self.level_edit = QLineEdit()
-        self.level_edit.setFixedWidth(82)
-        self.level_edit.setAccessibleName("Exact filtration threshold")
-        self.level_edit.editingFinished.connect(self._level_edited)
-        body.addLayout(_row(QLabel("f ≤ t"), self.threshold, self.level_edit))
-        self.show_threshold = QCheckBox("Mask")
-        self.show_threshold.setChecked(True)
-        self.show_threshold.toggled.connect(self._update_level)
-        self.scale_text = QLabel()
-        body.addLayout(_row(self.show_threshold, self.scale_text))
-
-        self.details = QWidget()
-        body.addWidget(self.details)
-        detail = QVBoxLayout(self.details)
-        detail.setContentsMargins(0, 3, 0, 0)
-        self.interval = QLabel()
-        self.interval.setWordWrap(True)
-        detail.addWidget(self.interval)
-        self.candidates = _selector()
-        self.candidates.setAccessibleName("Intervals at this point")
-        self.candidates.setToolTip("Choose a pair of endpoints at the selected diagram point")
-        self.model = _Candidates(self)
-        self.candidates.setModel(self.model)
-        self.candidates.currentIndexChanged.connect(self._choose_row)
-        self.previous = QPushButton("‹")
-        self.next = QPushButton("›")
-        for button, step in ((self.previous, -1), (self.next, 1)):
-            button.setFixedWidth(30)
-            button.setAccessibleName("Previous pair" if step < 0 else "Next pair")
-            button.clicked.connect(lambda checked, s=step: self._step(s))
-        detail.addLayout(_row(self.previous, self.candidates, self.next))
-
-        endpoints = QGridLayout()
-        self.locations, self.jump, self.at_value = [], [], []
-        for i, (name, symbol, color) in enumerate(
-            (("Birth", "●", BIRTH_COLOR), ("Death", "■", DEATH_COLOR))
-        ):
-            endpoints.addWidget(QLabel(f'<font color="{color}">{symbol}</font> {name}'), i, 0)
-            label = QLabel()
-            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            self.locations.append(label)
-            endpoints.addWidget(label, i, 1)
-            jump = QPushButton("Go")
-            jump.setToolTip(f"Go to the {name.lower()} slice")
-            jump.clicked.connect(lambda checked, j=i: self._jump(j))
-            self.jump.append(jump)
-            endpoints.addWidget(jump, i, 2)
-            button = QPushButton("Set t")
-            button.setToolTip(f"Set t to the exact {name.lower()} value")
-            button.clicked.connect(lambda checked, j=i: self._set_level(self._pair[j + 1]))
-            self.at_value.append(button)
-            endpoints.addWidget(button, i, 3)
-        endpoints.setColumnStretch(1, 1)
-        detail.addLayout(endpoints)
-        note = QLabel("Endpoints can depend on ties. They do not trace the whole cycle.")
-        note.setWordWrap(True)
-        detail.addWidget(note)
-        self.results.hide()
-        panel.addStretch()
+        self._update_regions()
 
     def _listen(self, enabled):
         layers = self.viewer.layers.events
@@ -283,18 +94,82 @@ class Explorer(QScrollArea):
                 event.connect(self._invalidate)
             else:
                 event.disconnect(self._invalidate)
+        if isinstance(self.image, Labels):
+            for event, callback in (
+                (events.selected_label, self._label_changed),
+                (events.paint, self._invalidate),
+                (events.labels_update, self._invalidate),
+            ):
+                if enabled:
+                    event.connect(callback)
+                else:
+                    event.disconnect(callback)
+
+    def _label_changed(self, event=None):
+        self.label_id.setText(str(self.image.selected_label))
+
+    def _update_regions(self):
+        self._regions = [
+            s
+            for s in self.viewer.layers
+            if isinstance(s, Shapes) and self.image is not None and s.ndim <= self.image.ndim
+        ]
+        with QSignalBlocker(self.roi):
+            self.roi.clear()
+            self.roi.addItems(["All locations", *(f"ROI · {s.name}" for s in self._regions)])
+            if self.region in self._regions:
+                self.roi.setCurrentIndex(1 + self._regions.index(self.region))
+        if self.region is not None and self.region not in self._regions:
+            self._choose_region()
+
+    def _watch_region(self, enabled):
+        if self.region is None:
+            return
+        e = self.region.events
+        for event in (e.data, e.scale, e.translate, e.rotate, e.shear, e.affine):
+            if enabled:
+                event.connect(self._region_changed)
+            else:
+                event.disconnect(self._region_changed)
+
+    def _region_changed(self, event=None):
+        self._region_timer.start()
+
+    def _choose_region(self):
+        self._watch_region(False)
+        self._region_timer.stop()
+        index = self.roi.currentIndex()
+        self.region = self._regions[index - 1] if index > 0 else None
+        self._watch_region(True)
+        self._filter()
+
+    def _draw_roi(self):
+        # Keep user drawings even after the dock is closed.
+        layer = self.viewer.add_shapes(
+            ndim=self.image.ndim,
+            name="PH regions",
+            edge_color="#ec7bcb",
+            face_color="transparent",
+            edge_width=1,
+            **_geometry(self.image),
+        )
+        self.roi.setCurrentIndex(1 + self._regions.index(layer))
+        self.viewer.layers.selection.active = layer
+        layer.mode = "add_rectangle"
 
     def _update_images(self, event=None):
-        if (
-            event is not None
-            and event.type in ("inserted", "removed")
-            and (not isinstance(event.value, Image) or event.value.metadata.get("cripser_mask"))
-        ):
-            return
+        if event is not None:
+            if event.type == "renamed" or isinstance(getattr(event, "value", None), Shapes):
+                self._update_regions()
+            if event.type in ("inserted", "removed") and (
+                not isinstance(event.value, (Image, Labels))
+                or event.value.metadata.get("cripser_mask")
+            ):
+                return
         images = [
             layer
             for layer in self.viewer.layers
-            if isinstance(layer, Image) and not layer.metadata.get("cripser_mask")
+            if isinstance(layer, (Image, Labels)) and not layer.metadata.get("cripser_mask")
         ]
         preferred = self.image
         if event is not None and event.type == "inserted" and event.value in images:
@@ -319,16 +194,54 @@ class Explorer(QScrollArea):
 
     def _choose_source(self):
         self._watch_image(False)
+        self._watch_region(False)
+        # Opt in separately for each input. The next volume may be much larger.
+        with QSignalBlocker(self.representatives), QSignalBlocker(self.scaled):
+            self.representatives.setChecked(False)
+            self.scaled.setChecked(False)
+        self.region = None
         self.image = self._images[self.sources.currentIndex()] if self._images else None
+        self._update_regions()
         self._watch_image(True)
         sample = self._sample_score(self.image)
         if sample is not None:
             for layer in self._images:
                 if self._sample_score(layer) is not None:
                     layer.visible = layer == self.image
+        labels = isinstance(self.image, Labels)
+        self.label_panel.setVisible(labels)
+        rank = self.image.ndim if self.image is not None else 2
+        with QSignalBlocker(self.scope):
+            self.scope.clear()
+            self.scope.setVisible(rank in (3, 4))
+            self.scope.addItem("Full 4D" if rank == 4 else "Full volume", False)
+            if rank in (3, 4):
+                self.scope.addItem("Time · axis 0", True)
+                if rank == 4 or self.image.metadata.get("cripser_time"):
+                    self.scope.setCurrentIndex(1)
         with QSignalBlocker(self.mode), QSignalBlocker(self.construction):
-            self.mode.setCurrentIndex(2 if sample is not None else 0)
-            self.construction.setCurrentIndex(1 if sample is not None else 0)
+            self.mode.clear()
+            if labels:
+                self.mode.addItem("Binary label", "binary")
+                self.mode.addItem("Signed distance", "distance")
+                self.mode.setToolTip(
+                    "Binary uses 0 inside the label. Signed distance is negative inside."
+                )
+                with QSignalBlocker(self.label_id):
+                    self._label_changed()
+            else:
+                for title, mode in (
+                    ("Dark first", "dark"),
+                    ("Bright first", "bright"),
+                    ("Probability", "probability"),
+                ):
+                    self.mode.addItem(title, mode)
+                self.mode.setCurrentIndex(2 if sample is not None else 0)
+                self.mode.setToolTip(
+                    "Dark first uses f = I. Bright first uses f = −I. Probability uses f = 1 − p."
+                )
+            self.construction.setCurrentIndex(int(sample is not None or labels))
+        self.scaled.setVisible(False)
         self._invalidate()
 
     @staticmethod
@@ -347,70 +260,130 @@ class Explorer(QScrollArea):
         self._run()
 
     def _mode_changed(self):
+        self.scaled.setVisible(self.mode.currentData() == "distance")
         if self.mode.currentData() == "probability":
             with QSignalBlocker(self.construction):
                 self.construction.setCurrentIndex(1)
         self._invalidate()
 
+    def _options(self):
+        label = None
+        spacing = None
+        by_frame = bool(self.scope.currentData())
+        if isinstance(self.image, Labels):
+            try:
+                label = int(self.label_id.text())
+            except ValueError as exc:
+                raise ValueError("Enter a label ID.") from exc
+            if self.mode.currentData() == "distance" and self.scaled.isChecked():
+                spacing = tuple(abs(float(v)) for v in self.image.scale[int(by_frame) :])
+                if not all(np.isfinite(s) and s > 0 for s in spacing):
+                    raise ValueError("Choose positive, finite spacing.")
+        if by_frame:
+            frame = dict(current_section(self.viewer, self.image) or ()).get(0, -1)
+            if not 0 <= frame < len(self.image.data):
+                raise ValueError("Move to a frame on the axis 0 slider in an axis-aligned view.")
+        return Options(label, spacing, self.representatives.isChecked(), by_frame)
+
     def _invalidate(self, event=None):
         self._accept_result = False
+        if self.worker is not None and self._movie_length:
+            self.worker.quit()
         self._timer.stop()
-        self.result = self.groups = self.group = self.row = None
+        self._region_timer.stop()
+        self.result = self.groups = self.group = self.row = self.frames = None
         self.diagram.groups = None
-        self.filtered = None
-        with QSignalBlocker(self.candidates):
+        self.filtered = self._cycle_key = None
+        self.timeline.set_dimension((), 0)
+        self.betti.clear()
+        self.interval.clear()
+        with QSignalBlocker(self.candidates), QSignalBlocker(self.cycle_choices):
             self.model.reset(None, ())
+            self.cycle_model.reset(None, ())
         self.results.hide()
+        self.movie.hide()
         self.overlays.clear()
+        if self.image is not None:
+            rank = self.image.ndim - int(bool(self.scope.currentData()))
+            self.construction.setItemText(0, f"V · {2 * rank} neighbors")
+            self.construction.setItemText(1, f"T · {3**rank - 1} neighbors")
         self._ready()
 
     def _ready(self):
         self.compute.setEnabled(False)
         self.demo.setEnabled(self.worker is None)
+        self.stop_movie.setVisible(bool(self._movie_length and self._accept_result))
         self.compute.setText("Computing…" if self.worker is not None else "Compute PH")
         if self.worker is not None:
-            self.info.setText(
-                "Computing the full image…"
-                if self._accept_result
-                else "Input changed. Waiting for the previous run to finish."
-            )
+            if self._movie_length:
+                self.info.setText(
+                    "Computing independent frames…"
+                    if self._accept_result
+                    else "Stopping after the current frame…"
+                )
+            else:
+                self.info.setText(
+                    "Computing the full image…"
+                    if self._accept_result
+                    else "Input changed. Waiting for the previous run to finish."
+                )
         elif self.image is None:
-            self.info.setText("Open a grayscale image or try the three probability maps.")
+            self.info.setText("Open an image, choose Labels, or try the sample.")
         else:
             try:
                 check_source(self.image)
+                opts = self._options()
             except (TypeError, ValueError) as exc:
                 self.info.setText(str(exc))
                 return
             data = self.image.data
             size = " × ".join(map(str, data.shape))
-            if data.ndim == 3:
-                size += " · full volume"
+            if opts.by_frame:
+                size += f" · {len(data)} frames"
+            elif data.ndim >= 3:
+                size += f" · full {data.ndim}D"
             score = self._sample_score(self.image)
             if score is not None:
                 size += f" · Dice {score:.4f} at p ≥ 0.5"
             if data.size * 8 >= 64 * 2**20:
-                size += f" · {data.size * 8 / 2**20:.0f} MiB input copy + PH memory"
+                if self.mode.currentData() == "distance":
+                    size += f" · {data.size * 8 / 2**20:.0f} MiB distance field + working memory"
+                else:
+                    count = data.size // len(data) if opts.by_frame else data.size
+                    size += f" · {count * 8 / 2**20:.0f} MiB input copy + PH memory"
+            if opts.representatives:
+                size += " · Cycles need extra memory. Start small."
             self.info.setText(size)
             self.compute.setEnabled(True)
 
     def _run(self):
-        if self.worker is not None or not self.compute.isEnabled():
+        # The viewer can change between a slider event and its deferred refresh.
+        self._ready()
+        if not self.compute.isEnabled():
             return
+        options = self._options()
         self._invalidate()
         self._accept_result = True
+        self._movie_length = len(self.image.data) if options.by_frame else 0
         self.worker = create_worker(
-            analyze,
+            _movie_worker if options.by_frame else analyze,
             self.image.data,
             self.mode.currentData(),
             "VT"[self.construction.currentIndex()],
+            options,
             _ignore_errors=True,
         )
+        if options.by_frame:
+            self.worker.yielded.connect(self._progress)
         self.worker.returned.connect(self._receive)
         self.worker.errored.connect(self._error)
         self.worker.finished.connect(self._finished)
         self._ready()
         self.worker.start()
+
+    def _progress(self, completed):
+        if self._accept_result and self._movie_length:
+            self.info.setText(f"Computed {completed:,} of {self._movie_length:,} frames…")
 
     def _error(self, error):
         if self._accept_result:
@@ -418,6 +391,7 @@ class Explorer(QScrollArea):
 
     def _finished(self):
         self.worker = None
+        self._movie_length = 0
         if self._closed:
             return
         error = self.info.text() if self._accept_result and self.result is None else None
@@ -425,31 +399,42 @@ class Explorer(QScrollArea):
         if error:
             self.info.setText(error)
 
-    def _receive(self, result):
-        if not self._accept_result or self._closed:
+    def _receive(self, output):
+        if not self._accept_result or self._closed or output is None:
             return
-        self.result = result
+        if isinstance(output, tuple):
+            self.frames = output
+            self.result = output[0]
+            with QSignalBlocker(self.frame):
+                self.frame.setRange(0, len(output) - 1)
+        else:
+            self.result = output
+        result = self.result
         with QSignalBlocker(self.dimension):
             self.dimension.clear()
             self.dimension.addItems(
-                ["H₀ · Components", "H₁ · Loops", "H₂ · Voids"][: len(result.shape)]
+                ["H₀ · Components", "H₁ · Loops", "H₂ · Voids", "H₃ · 3-cycles"][
+                    : len(result.shape)
+                ]
             )
             self.dimension.setCurrentIndex(1)
         with QSignalBlocker(self.on_plane):
             self.on_plane.setChecked(False)
-        self.level = (result.low + result.high) / 2
-        if result.mode == "probability":
-            self.level = np.clip(0.5, result.low, result.high)
-        self.results.show()
+        self.level = 0.0 if result.mode == "distance" else (result.low + result.high) / 2
         self._dimension_changed()
 
     def _dimension_changed(self):
         if self.result is None:
             return
-        dim, b, d = self.result.pairs[:, :3].T
-        self._max_life = np.max(
-            d - b, where=(dim == self.dimension.currentIndex()) & np.isfinite(d), initial=0.0
-        )
+        frames = self.frames or (self.result,)
+        dim = self.dimension.currentIndex()
+        self.timeline.set_dimension(self.frames or (), dim)
+        self._max_life = 0.0
+        for result in frames:
+            dims, b, d = result.pairs[:, :3].T
+            self._max_life = max(
+                self._max_life, np.max(d - b, where=(dims == dim) & np.isfinite(d), initial=0.0)
+            )
         self.min_life = 0.0
         self.minimum.setText("0")
         with QSignalBlocker(self.lifetime):
@@ -479,31 +464,71 @@ class Explorer(QScrollArea):
     def _plane_changed(self, event=None):
         if self.result is not None:
             self._timer.start()
+        elif self.image is not None and self.scope.currentData() and self.worker is None:
+            self._ready()
+
+    def _jump_frame(self, frame):
+        if self.frames is not None:
+            coord = np.zeros(self.image.ndim)
+            coord[0] = frame
+            axis = self.viewer.dims.ndim - self.image.ndim
+            self.viewer.dims.set_point(axis, float(self.image.data_to_world(coord)[0]))
 
     def _refresh_plane(self, force=False):
         if self.result is None:
             return
-        self.plane = current_plane(self.viewer, self.image)
-        self.on_plane.setVisible(self.image.ndim == 3)
-        self.on_plane.setEnabled(self.plane is not None)
+        section = current_section(self.viewer, self.image)
+        self.section = section or ()
+        if self.frames is not None:
+            t = dict(self.section).get(0, -1)
+            if not 0 <= t < len(self.frames):
+                self.results.hide()
+                self.movie.hide()
+                self.overlays.clear()
+                self._ready()
+                return
+            if t != self.result.frame or self.movie.isHidden():
+                self.result = self.frames[t]
+                self.row = self._cycle_key = None
+                force = True
+                self._ready()
+            with QSignalBlocker(self.frame):
+                self.frame.setValue(t)
+            self.movie.show()
+        self.results.show()
+        self.on_plane.setVisible(len(self.result.shape) >= 3)
+        self.on_plane.setEnabled(len(self.section) > int(self.frames is not None))
         self.show_threshold.setEnabled(
-            self.viewer.dims.ndisplay == 2 and (self.image.ndim == 2 or self.plane is not None)
+            self.viewer.dims.ndisplay == 2
+            and section is not None
+            and len(section) == self.image.ndim - 2
         )
+        self.draw_roi.setEnabled(self.show_threshold.isEnabled())
         if force or self.on_plane.isChecked():
             self._filter()
         else:
-            # Scrolling the image must preserve the diagram zoom and selection.
             if self.group is not None:
                 self._pick(self.group, preserve=True)
             self._update_mask()
 
     def _filter(self):
-        if self.result is None:
+        if self.result is None or self.results.isHidden():
             return
+        roi = None
+        self.roi_info.setVisible(self.region is not None)
+        if self.region is not None:
+            roi = Rectangles.from_layer(self.image, self.region)
+            n = len(roi.maps)
+            self.roi_info.setText(
+                f"{n} rectangle{'s' if n != 1 else ''} · projected through slices"
+                if roi.maps
+                else "Draw a rectangle in the selected Shapes layer."
+            )
         rows = self.result.select(
             self.dimension.currentIndex(),
             self.min_life,
-            self.plane if self.on_plane.isChecked() else None,
+            self.section if self.on_plane.isChecked() else (),
+            roi,
         )
         self.filtered = rows
         self.groups = Groups.collect(self.result, rows)
@@ -519,15 +544,17 @@ class Explorer(QScrollArea):
             self._pick(int(group), preserve=True)
         else:
             self.row = self.group = None
+            self.interval.clear()
             with QSignalBlocker(self.candidates):
                 self.model.reset(None, ())
             self.details.hide()
             self.overlays.mark(self.image, self.result, None)
+            self.overlays.hide_cycle()
         self._set_level(self.level)
 
     def _pick(self, group, preserve=False):
         self.group = group
-        members = self.result.nearest_first(self.groups.members(group), self.plane)
+        members = self.result.nearest_first(self.groups.members(group), self.section)
         with QSignalBlocker(self.candidates):
             self.model.reset(self.result, members)
             index = 0
@@ -537,8 +564,6 @@ class Explorer(QScrollArea):
                     index = int(match[0])
             self.candidates.setCurrentIndex(index)
         self.details.show()
-        for control in (self.candidates, self.previous, self.next):
-            control.setVisible(len(members) > 1)
         self._choose_row()
         if not preserve:
             self._highlight()
@@ -559,25 +584,84 @@ class Explorer(QScrollArea):
         if selected != self.row or self.overlays.markers not in self.viewer.layers:
             self.overlays.mark(self.image, self.result, selected)
         self.row = selected
-        for i, coords in enumerate(self._endpoints):
-            valid = np.all(coords >= 0)
-            label = _position(coords) if valid else "No death"
-            if self.plane is not None and valid:
-                axis, pos = self.plane
-                delta = int(coords[axis]) - pos
-                if delta:
-                    label += f" ({delta:+d})"
-            self.locations[i].setText(label)
-            self.jump[i].setVisible(self.plane is not None)
-            self.jump[i].setEnabled(bool(valid))
-            self.at_value[i].setEnabled(bool(np.isfinite(self._pair[i + 1])))
+        self.cycle_panel.setVisible(self.result.cycles is not None)
+        if self.result.cycles is not None:
+            key = (self.result.frame, *self._pair[:3])
+            if key != self._cycle_key:
+                self._cycle_key = key
+                # Tied cycles belong to the whole interval, even under an ROI.
+                rows = self.result.cycle_rows(self.row)
+                with QSignalBlocker(self.cycle_choices), QSignalBlocker(self.show_cycle):
+                    self.cycle_model.reset(self.result, rows)
+                    self.cycle_choices.setCurrentIndex(0)
+                    self.show_cycle.setChecked(len(rows) == 1)
+        self._display_cycle()
 
     @property
     def _endpoints(self):
-        return self.result.creators[self.row], self.result.destroyers[self.row]
+        return (
+            self.result.in_layer(self.result.creators[self.row]),
+            self.result.in_layer(self.result.destroyers[self.row]),
+        )
 
     def _jump(self, which):
         move_to(self.viewer, self.image, self._endpoints[which])
+
+    def _cycle_row(self):
+        return self.cycle_model.rows[self.cycle_choices.currentIndex()]
+
+    def _locate_cycle(self):
+        first = self.result.cycles[self._cycle_row()][0]
+        # A T vertex can be at the high edge of the last pixel.
+        anchor = np.minimum(first[: len(self.result.shape)], np.asarray(self.result.shape) - 1)
+        move_to(self.viewer, self.image, self.result.in_layer(anchor))
+
+    def _display_cycle(self):
+        if self.result is None or self.row is None:
+            return
+        has_cycles = self.result.cycles is not None
+        tied = has_cycles and len(self.cycle_model.rows) > 1
+        show = has_cycles and self.show_cycle.isChecked()
+        independent = show and tied
+        spatial = tuple((i, j) for i, j in self.section if self.frames is None or i != 0)
+        if has_cycles:
+            set_visible(self.overlays.markers, not independent)
+        for widget in (self.candidates, self.previous, self.next):
+            widget.setVisible(not independent and len(self.model.rows) > 1)
+        for i, coords in enumerate(self._endpoints):
+            valid = np.all(coords >= 0)
+            label = _position(coords[int(self.frames is not None) :]) if valid else "No death"
+            if spatial and valid:
+                offsets = [int(coords[axis]) - pos for axis, pos in spatial]
+                if any(offsets):
+                    label += " (" + ", ".join(f"{d:+d}" for d in offsets) + ")"
+            self.locations[i].setText("—" if independent else label)
+            self.jump[i].setVisible(bool(spatial and not independent))
+            self.jump[i].setEnabled(bool(valid))
+            self.at_value[i].setEnabled(bool(np.isfinite(self._pair[i + 1])))
+        if not has_cycles:
+            return
+        self.cycle_choices.setEnabled(show)
+        self.cycle_go.setVisible(bool(spatial))
+        self.cycle_go.setEnabled(show)
+        notes = []
+        if tied:
+            notes.append(
+                "Tied interval. Cycles can belong to different endpoints, even outside the ROI."
+            )
+        if show and current_section(self.viewer, self.image) is None:
+            self.overlays.hide_cycle()
+            notes.append("Use an axis-aligned view to see the cycle.")
+        elif show:
+            drawn = self.overlays.draw_cycle(
+                self.image, self.result, self._cycle_row(), self.section
+            )
+            if not drawn:
+                notes.append("No cycle cells on this slice. Use Go.")
+        else:
+            self.overlays.hide_cycle()
+        self.cycle_info.setText(" ".join(notes))
+        self.cycle_info.setVisible(bool(notes))
 
     def _level_moved(self, value):
         if self.result is not None:
@@ -611,7 +695,13 @@ class Explorer(QScrollArea):
             return
         mode = self.result.mode
         level = original_level(self.level, mode)
-        name = {"probability": "p ≥", "dark": "I ≤", "bright": "I ≥"}[mode]
+        name = {
+            "probability": "p ≥",
+            "dark": "I ≤",
+            "bright": "I ≥",
+            "binary": "Binary ≤",
+            "distance": "Distance ≤",
+        }[mode]
         self.scale_text.setText(f"{name} {_number(level)}")
         self.scale_text.setToolTip(f"Input threshold {level!r} · Filtration t = {self.level!r}")
         self._update_mask()
@@ -620,12 +710,18 @@ class Explorer(QScrollArea):
     def _update_mask(self):
         self.overlays.show_mask(
             self.image,
-            self.result.mode,
+            self.result,
             self.level,
             self.show_threshold.isChecked(),
         )
 
     def _highlight(self):
+        if self.frames is not None:
+            count = self.timeline.at(self.level, self.result.frame)
+            label = f"β{self.dimension.currentIndex()} = {count:,}"
+            if not len(self.result.pairs) and self.result.options.label is not None:
+                label = "Label absent"
+            self.betti.setText(label)
         alive = self.diagram.highlight(self.level, self.group)
         n, k = len(self.filtered), len(self.groups.points)
         self.stats.setText(
@@ -642,14 +738,19 @@ class Explorer(QScrollArea):
             )
             self.interval.setToolTip(f"Row {self.row} in the full persistence table")
 
-    def _save(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export filtered intervals", "intervals.csv", "CSV files (*.csv)"
-        )
+    def _save(self, all_frames=False):
+        title = "Export all frames" if all_frames else "Export filtered intervals"
+        path, _ = QFileDialog.getSaveFileName(self, title, "intervals.csv", "CSV files (*.csv)")
         if path and self.result is not None:
             try:
-                self.result.export(path, self.filtered)
-                self.info.setText(f"Saved {len(self.filtered):,} intervals.")
+                if all_frames:
+                    tables = [(r, range(len(r.pairs))) for r in self.frames]
+                    export_tables(path, tables)
+                    count = sum(len(rows) for _, rows in tables)
+                else:
+                    self.result.export(path, self.filtered)
+                    count = len(self.filtered)
+                self.info.setText(f"Saved {count:,} intervals.")
             except OSError as exc:
                 self.info.setText(str(exc))
 
@@ -665,6 +766,9 @@ class Explorer(QScrollArea):
         self._closed = True
         self._listen(False)
         self._watch_image(False)
+        self._watch_region(False)
+        self.region = None
+        self._regions.clear()
         self._invalidate()
         self.image = None
         self._images.clear()

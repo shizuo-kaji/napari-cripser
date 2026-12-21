@@ -39,7 +39,7 @@ def test_pairs_match_direct_call(order, shape, construction, mode):
         [[0, 1]],
         np.empty((0, 2)),
         np.zeros(2),
-        np.zeros((2, 3, 4, 5)),
+        np.zeros((2, 3, 4, 5, 2)),
         np.ones((3, 3), dtype=complex),
         np.array([[np.nan]]),
         np.array([[np.inf]]),
@@ -84,11 +84,11 @@ def test_ties_and_essential_endpoints():
     assert groups.counts.tolist() == [2]
     members = groups.members(0)
     assert len(np.unique(r.destroyers[members], axis=0)) == 2
-    left = r.nearest_first(members, (1, 0))
-    right = r.nearest_first(members, (1, image.shape[1] - 1))
+    left = r.nearest_first(members, ((1, 0),))
+    right = r.nearest_first(members, ((1, image.shape[1] - 1),))
     np.testing.assert_array_equal(left, right[::-1])
-    assert not len(r.select(0, plane=(0, -1)))
-    assert not len(r.select(1, plane=(1, image.shape[1])))
+    assert not len(r.select(0, section=((0, -1),)))
+    assert not len(r.select(1, section=((1, image.shape[1]),)))
     assert not len(Groups.collect(r, r.select(1, 1.1)).counts)
     assert np.isinf(r.pairs[r.select(0, 2), 2]).all()
 

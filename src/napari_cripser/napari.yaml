@@ -11,6 +11,12 @@ contributions:
     - id: napari-cripser.two_loops
       title: Load two loops with the same lifetime
       python_name: napari_cripser._samples:two_loops
+    - id: napari-cripser.changing_labels
+      title: Load a labeled movie with changing holes
+      python_name: napari_cripser._samples:changing_labels
+    - id: napari-cripser.cavities
+      title: Load a time series of small 3D volumes
+      python_name: napari_cripser._samples:cavities
   widgets:
     - command: napari-cripser.explorer
       display_name: CubicalRipser Explorer
@@ -21,3 +27,9 @@ contributions:
     - command: napari-cripser.two_loops
       key: two-loops
       display_name: Two loops, one diagram point
+    - command: napari-cripser.changing_labels
+      key: changing-labels
+      display_name: Changing holes (Labels movie)
+    - command: napari-cripser.cavities
+      key: cavities
+      display_name: Changing cavities (4D)
