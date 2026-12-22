@@ -8,7 +8,14 @@ import pytest
 
 from napari_cripser._analysis import Options, analyze
 from napari_cripser._samples import cavities
-from napari_cripser._zigzag import compute_barcode, export_barcode, same_counts
+from napari_cripser._zigzag import (
+    bar_endpoints,
+    changed_pixels,
+    compute_barcode,
+    export_barcode,
+    locate_barcode,
+    same_counts,
+)
 
 
 def _check_counts(frames, level, barcode):
@@ -112,6 +119,53 @@ def test_connector_only_bar_has_no_observed_frame(tmp_path):
     for i in range(2):
         assert int(row[f"creator_{i}"]) == zz[1, 3 + i]
         assert int(row[f"destroyer_{i}"]) == zz[1, 6 + i]
+
+
+@pytest.mark.parametrize("connect", ["union", "intersection"])
+@pytest.mark.parametrize("construction", ["V", "T"])
+@pytest.mark.parametrize("shape", [(6, 7), (4, 4, 5)])
+def test_bars_start_and_end_at_the_pixel_that_changed(shape, construction, connect):
+    rng = np.random.default_rng(23)
+    masks = np.empty((300, *shape), dtype=bool)
+    masks[0] = rng.random(shape) < 0.6
+    flips = [None]
+    for t in range(1, len(masks)):
+        flips.append(tuple(int(rng.integers(n)) for n in shape))
+        masks[t] = masks[t - 1]
+        masks[t][flips[t]] ^= True
+    table = cripser.compute_zigzag(
+        masks, filtration=construction, connect=connect, maxdim=len(shape) - 1
+    )
+    pixels = changed_pixels(masks, table, construction, connect)
+    moved = 0
+    for (_, start, end, *cells), (first, last) in zip(table, pixels, strict=True):
+        if start == 0:
+            assert masks[0][tuple(first)]
+        else:
+            assert tuple(first) == flips[int(np.ceil(start))]
+        if end == len(masks) - 1:
+            assert np.all(last == -1)
+        else:
+            assert tuple(last) == flips[int(np.floor(end)) + 1]
+            moved += tuple(last) != tuple(map(int, cells[3 : 3 + len(shape)]))
+    # The anchor of a cell is often another pixel.
+    assert len(table) > 20 and moved
+
+
+def test_bar_endpoints_change_between_neighboring_frames():
+    movie = same_counts()[1][0]
+    frames = analyze(movie, "binary", "T", Options(label=1, by_frame=True))
+    table, pixels = locate_barcode(movie, frames, 0.5, "union")
+    first, second = sorted(np.flatnonzero(table[:, 0] == 1), key=lambda row: table[row, 1])
+    # The first hole fills in the union with frame 2. The second one opens
+    # when the pixels of frame 1 are removed from that union.
+    (_, (role, (t, y, x))) = bar_endpoints(table[first], pixels[first])
+    assert (role, t) == ("end", 1) and movie[1:3, y, x].tolist() == [0, 1]
+    ((role, (t, y, x)),) = bar_endpoints(table[second], pixels[second])
+    assert (role, t) == ("start", 2) and movie[1:3, y, x].tolist() == [1, 0]
+    # A half step belongs to both neighbors, a missing end to none.
+    ends = bar_endpoints(np.array([1, 0.5, 2]), np.array([[3, 4], [-1, -1]]))
+    assert ends == [("start", (0, 3, 4)), ("start", (1, 3, 4))]
 
 
 def test_single_volume_bar_and_csv(tmp_path):

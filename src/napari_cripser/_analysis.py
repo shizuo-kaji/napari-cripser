@@ -2,26 +2,40 @@
 
 import csv
 import os
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from math import prod
 
 import cripser
 import numpy as np
 
+# Independent frames computed at once, and the voxels they may hold as float64
+# copies in total. 2**25 voxels take 256 MiB.
+PARALLEL_FRAMES = 4
+PARALLEL_VOXELS = 2**25
+
 
 def validate_image(data):
-    """Check shape and dtype before making any copy of the input."""
-    if not isinstance(data, np.ndarray):
-        raise TypeError("Select an in-memory NumPy array.")
-    if data.ndim not in (2, 3, 4) or 0 in data.shape:
+    """Check shape and dtype without reading any values from a lazy array."""
+    shape = getattr(data, "shape", None)
+    if shape is None or not hasattr(data, "dtype") or not hasattr(data, "__getitem__"):
+        raise TypeError("Select a layer backed by a NumPy or lazy array.")
+    if len(shape) not in (2, 3, 4) or 0 in shape:
         raise ValueError("Choose a nonempty 2D, 3D or 4D image.")
-    if data.dtype.kind not in "buif":
+    if np.dtype(data.dtype).kind not in "buif":
         raise ValueError("The image must have real, scalar values.")
+
+
+def is_lazy(data):
+    """Dask, Zarr and HDF5 arrays read their values only when indexed."""
+    return not isinstance(data, np.ndarray)
 
 
 def to_filtration(data, mode):
     """Make one owned float64 buffer for either a full image or a mask plane."""
     validate_image(data)
-    f = np.array(data, dtype=np.float64, order="K", copy=True)
+    f = np.array(np.asarray(data), dtype=np.float64, order="K", copy=True)
     lo, hi = float(f.min()), float(f.max())
     if not np.isfinite(lo) or not np.isfinite(hi):
         raise ValueError("Remove NaN and infinite values before computing.")
@@ -58,12 +72,38 @@ class Options:
     spacing: tuple[float, ...] | None = None
     representatives: bool = False
     by_frame: bool = False
+    # None selects thread_limit().
+    threads: int | None = None
+
+
+def frame_plan(shape, options):
+    """Split the threads between frames. Return (frames at once, threads per frame)."""
+    count, *spatial = shape
+    threads = thread_limit() if options.threads is None else options.threads
+    if options.representatives:
+        # The extra reduction can already dominate the memory of a single frame.
+        return 1, threads
+    try:
+        budget = threads or int(os.environ["CRIPSER_NUM_THREADS"])
+    except (KeyError, ValueError):
+        return 1, threads
+    # CubicalRipser computes H0 and H1 of a 2D image on two threads in any case.
+    needed = 2 if len(spatial) == 2 else 1
+    at_once = min(PARALLEL_FRAMES, budget // needed, count, PARALLEL_VOXELS // prod(spatial))
+    return (at_once, budget // at_once) if at_once > 1 else (1, threads)
+
+
+def validate_spacing(spacing, rank):
+    if len(spacing) != rank or not all(np.isfinite(s) and s > 0 for s in spacing):
+        raise ValueError("Choose one positive, finite spacing for each spatial axis.")
 
 
 def signed_distance(mask, spacing=None):
     """Negative inside the label. Count the space just outside the image as background."""
     from scipy.ndimage import distance_transform_edt
 
+    if spacing is not None:
+        validate_spacing(spacing, mask.ndim)
     inner = distance_transform_edt(np.pad(mask, 1), sampling=spacing)
     outer = distance_transform_edt(~mask, sampling=spacing)
     outer -= inner[(slice(1, -1),) * mask.ndim]
@@ -92,6 +132,12 @@ class Result:
         # 2D and 3D use three columns per location. Full 4D uses four.
         start = 7 if len(self.shape) == 4 else 6
         return self.pairs[:, start : start + len(self.shape)]
+
+    def betti(self, level):
+        """Count the intervals alive at a filtration level, in each dimension."""
+        dims, birth, death = self.pairs[:, :3].T
+        alive = dims[(birth <= level) & (level < death)].astype(np.intp)
+        return np.bincount(alive, minlength=len(self.shape))
 
     def in_layer(self, coords):
         """Lift spatial coordinates into a movie, preserving the missing sentinel."""
@@ -215,6 +261,7 @@ class Groups:
 
 
 def _analyze_one(data, mode, construction, options, frame):
+    data = np.asarray(data)
     field = None
     if mode in ("binary", "distance"):
         if options.label is None:
@@ -224,7 +271,9 @@ def _analyze_one(data, mode, construction, options, frame):
             if frame is None:
                 raise ValueError(f"Label {options.label} is absent from this image.")
             # Do not invent a component at a background level in a missing frame.
-            return Result(np.empty((0, 9)), data.shape, mode, construction, 0, 0, options, frame)
+            cycles = [] if options.representatives else None
+            empty = np.empty((0, 9))
+            return Result(empty, data.shape, mode, construction, 0, 0, options, frame, cycles)
         if mode == "binary":
             f = (~mask).astype(np.float64)
         else:
@@ -241,20 +290,49 @@ def _analyze_one(data, mode, construction, options, frame):
         f,
         filtration=construction,
         maxdim=f.ndim - 1,
-        n_threads=thread_limit(),
+        n_threads=thread_limit() if options.threads is None else options.threads,
         representatives=options.representatives,
     )
     pairs, cycles = output if options.representatives else (output, None)
     return Result(pairs, f.shape, mode, construction, low, high, options, frame, cycles, field)
 
 
-def iter_frames(data, mode, construction, options):
-    """Yield independently computed frames so a movie can stop between them."""
+def iter_frames(data, mode, construction, options, stopped=lambda: False):
+    """Yield independently computed frames in order, reading one at a time.
+
+    A few frames are computed at once. Closing the generator, or a true value of
+    ``stopped()``, waits for these and starts no others.
+    """
     validate_image(data)
-    if data.ndim not in (3, 4):
+    count, *spatial = data.shape
+    if len(spatial) not in (2, 3):
         raise ValueError("Use a (t, y, x) or (t, z, y, x) image.")
-    for i, volume in enumerate(data):
-        yield _analyze_one(volume, mode, construction, options, i)
+    at_once, threads = frame_plan(data.shape, options)
+    options = replace(options, threads=threads)
+    if at_once == 1:
+        for i in range(count):
+            if stopped():
+                return
+            yield _analyze_one(np.asarray(data[i]), mode, construction, options, i)
+        return
+    pending = deque()
+    with ThreadPoolExecutor(at_once, thread_name_prefix="cripser-frame") as pool:
+        try:
+            for i in range(count):
+                if stopped():
+                    return
+                # Read here, since some lazy sources are not safe to share.
+                volume = np.asarray(data[i])
+                if stopped():
+                    return
+                pending.append(pool.submit(_analyze_one, volume, mode, construction, options, i))
+                if len(pending) == at_once:
+                    yield pending.popleft().result()
+            while pending and not stopped():
+                yield pending.popleft().result()
+        finally:
+            for frame in pending:
+                frame.cancel()
 
 
 def combine_frames(frames):

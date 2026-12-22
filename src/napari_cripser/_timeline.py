@@ -3,7 +3,7 @@
 from itertools import pairwise
 
 import numpy as np
-from qtpy.QtCore import QPointF, Signal
+from qtpy.QtCore import QPointF, Qt, Signal
 from qtpy.QtGui import QColor, QPainter, QPen
 from qtpy.QtWidgets import QWidget
 
@@ -19,22 +19,37 @@ class Timeline(QWidget):
             "Click to jump to a frame. Counts use all intervals before spatial or lifetime filters."
         )
         self.counts = []
+        self.reference = []
         self.frame = 0
         self._ends = []
+        self._reference_ends = []
+        self._static = False
+
+    @staticmethod
+    def _sorted_ends(results, dimension):
+        return [np.sort(r.pairs[r.pairs[:, 0] == dimension, 1:3], axis=0) for r in results]
+
+    @staticmethod
+    def _count(ends, level):
+        return [
+            int(np.searchsorted(b, level, side="right") - np.searchsorted(d, level, side="right"))
+            for b, d in (pair.T for pair in ends)
+        ]
 
     def set_dimension(self, frames, dimension):
         self.counts = []
-        self._ends = []
-        for frame in frames:
-            rows = frame.pairs[:, 0] == dimension
-            self._ends.append(np.sort(frame.pairs[rows, 1:3], axis=0))
+        self._ends = self._sorted_ends(frames, dimension)
+
+    def set_reference(self, results, dimension):
+        """Draw the counts of an earlier run. A single image applies to all frames."""
+        self.reference = []
+        self._static = len(results) > 0 and results[0].frame is None
+        self._reference_ends = self._sorted_ends(results, dimension)
 
     def at(self, level, frame):
         self.frame = frame
-        self.counts = [
-            int(np.searchsorted(b, level, side="right") - np.searchsorted(d, level, side="right"))
-            for b, d in (ends.T for ends in self._ends)
-        ]
+        self.counts = self._count(self._ends, level)
+        self.reference = self._count(self._reference_ends, level)
         self.update()
         return self.counts[frame]
 
@@ -53,15 +68,25 @@ class Timeline(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillRect(self.rect(), QColor("#19232e"))
-        peak = max(1, max(self.counts))
+        n = len(self.counts)
+        reference = self.reference * n if self._static else self.reference[:n]
+        peak = max(1, *self.counts, *reference)
         area = self.contentsRect()
         step = area.width() / max(1, len(self.counts) - 1)
-        points = [
-            QPointF(
-                area.left() + i * step, self.height() - 7 - value / peak * (self.height() - 14)
-            )
-            for i, value in enumerate(self.counts)
-        ]
+
+        def place(counts):
+            return [
+                QPointF(
+                    area.left() + i * step,
+                    self.height() - 7 - value / peak * (self.height() - 14),
+                )
+                for i, value in enumerate(counts)
+            ]
+
+        painter.setPen(QPen(QColor("#f2f5f8"), 1, Qt.DashLine))
+        for a, b in pairwise(place(reference)):
+            painter.drawLine(a, b)
+        points = place(self.counts)
         painter.setPen(QPen(QColor("#49d9c4"), 2))
         for a, b in pairwise(points):
             painter.drawLine(a, b)

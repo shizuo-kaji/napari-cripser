@@ -1,37 +1,48 @@
 # CubicalRipser Explorer
 
-Explore connected components, loops and cavities in [napari](https://napari.org/).
-Click the persistence diagram to see where a feature appears and disappears.
-Inspect a representative cycle, compare thresholds or follow changes over time.
+CubicalRipser Explorer is a [napari](https://napari.org/) plugin for examining
+the persistent homology of images and segmentations. It computes persistence
+diagrams with [CubicalRipser](https://shizuo-kaji.github.io/CubicalRipser/)
+and links each point to the pixels or voxels where the corresponding connected
+component, loop or cavity appears and disappears. Representative cycles can be
+displayed on the image, results can be compared with earlier ones, and changes
+over time can be summarized with zigzag barcodes. For segmentations, the plugin
+lists the Betti numbers of all labels.
 
-## Install and open
+## Installation
 
-Use Python 3.11 or later in the same environment as napari. For a fresh
-environment, install one Qt binding with napari first, for example
-`python -m pip install "napari[pyqt6]"`.
+The plugin requires Python 3.11 or later and should be installed in the same
+environment as napari. In a new environment, first install napari with one Qt
+binding, for example with `python -m pip install "napari[pyqt6]"`.
 
 ```sh
 python -m pip install napari-cripser
 python -m napari -w napari-cripser
 ```
 
-In an existing viewer, restart napari and select **Plugins → CubicalRipser Explorer**.
+If napari was already running, restart it. The dock is available from
+**Plugins → CubicalRipser Explorer**.
 
-## Try it in a minute
+## Examples
 
-Click **Try Same Dice**. Three probability maps have the same Dice score.
-One has a boundary notch and the others have holes of different lifetimes.
-Switch maps and choose **Compute PH**. Click **Set t** beside Death to
-see the selected hole fill.
+**Try Same Dice** opens three probability maps whose masks have the same Dice
+score. One has a boundary notch, and the other two have holes with different
+lifetimes. Select a map in the dock and click **Compute PH** to see its
+diagram. **Compare** overlays the diagram of an earlier result. **Set t** beside
+Death moves the threshold to the value at which the selected hole is filled.
 
-In **File → Open Sample → CubicalRipser Explorer**, try **Retinal vessels**
-to edit a segmentation or **Same counts, different histories** to compare
-two movies with identical loop counts and different zigzag barcodes.
+Further examples are listed under **File → Open Sample → CubicalRipser
+Explorer**. **Retinal vessels** shows how a small edit to a segmentation
+changes its loop count. **Same counts, different histories** contains two
+movies with identical loop counts and different zigzag barcodes.
 
-The plugin uses [CubicalRipser](https://shizuo-kaji.github.io/CubicalRipser/).
-It supports single-scale NumPy images and Labels in two to four dimensions.
-Cycle and zigzag computations are optional and can require substantial memory.
-See the [illustrated guide](https://github.com/shizuo-kaji/napari-cripser#readme)
-for GUI controls, data conventions and CSV output.
+## Scope
+
+The plugin accepts single-scale Image and Labels layers in two to four
+dimensions, backed by NumPy or lazy arrays. Cycle and zigzag computations are
+optional and can require substantial memory. The computations can also be called
+from Python scripts. The
+[documentation](https://github.com/shizuo-kaji/napari-cripser#readme) describes
+the controls, data conventions and CSV output.
 
 The plugin code is distributed under the MIT license.

@@ -216,7 +216,12 @@ def test_input_selection_and_range_errors(dock, qtbot):
     assert not dock.compute.isEnabled()
     da = pytest.importorskip("dask.array")
     v.add_image(da.zeros((10, 10), chunks=(5, 5)))
-    assert not dock.compute.isEnabled()
+    assert dock.compute.isEnabled() and "read on Compute" in dock.info.text()
+    # A large lazy volume must not be read by accident.
+    v.add_image(da.zeros((1024, 1024, 1024), chunks=(1, 1024, 1024)))
+    assert not dock.compute.isEnabled() and "8 GiB" in dock.info.text()
+    dock.scope.setCurrentIndex(1)
+    assert dock.compute.isEnabled() and "one frame at a time" in dock.info.text()
     image = v.add_image(np.ones((6, 6)) * 3)
     dock.mode.setCurrentIndex(2)
     dock.compute.click()
@@ -559,7 +564,9 @@ def test_stop_movie_between_frames(dock, qtbot, monkeypatch, interrupt):
     finally:
         finish.set()
     qtbot.waitUntil(lambda: dock.worker is None)
-    assert calls == [0, 1]
+    # Frames in progress finish before the worker does. The others never start.
+    assert sorted(calls) == list(range(len(calls)))
+    assert 2 <= len(calls) <= 1 + _analysis.PARALLEL_FRAMES
     assert dock.result is None and dock.frames is None
     assert list(dock.viewer.layers) == [layer]
     if interrupt == "stop":

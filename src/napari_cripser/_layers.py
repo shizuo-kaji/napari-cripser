@@ -1,24 +1,36 @@
 """Map NumPy endpoints to napari layers without changing the input image."""
 
+from math import prod
+
 import numpy as np
 from napari.layers import Image, Points, Vectors
 from napari.utils.colormaps import Colormap
 
-from ._analysis import to_filtration, validate_image
+from ._analysis import is_lazy, to_filtration, validate_image
 from ._geometry import cycle_geometry
 
 BIRTH_COLOR = "#31d9c4"
 DEATH_COLOR = "#ffac58"
+BAR_COLOR = "#e6a2ff"
+# Marking more pairs hides the image and slows down the viewer.
+MARKED_PAIRS = 10_000
+# Reading a whole lazy volume needs an explicit decision above 4 GiB of float64.
+LAZY_VOXELS = 2**29
 MASK_COLORS = Colormap(
     colors=[[0, 0, 0, 0], [0.13, 0.54, 0.99, 1]],
     name="cripser_foreground",
 )
 
 
-def check_source(image):
+def check_source(image, by_frame=False):
     if getattr(image, "rgb", False) or image.multiscale:
         raise ValueError("Choose a single-scale grayscale image or Labels layer.")
     validate_image(image.data)
+    if is_lazy(image.data) and not by_frame and prod(image.data.shape) > LAZY_VOXELS:
+        size = prod(image.data.shape) / 2**27
+        raise ValueError(
+            f"This lazy volume needs {size:,.0f} GiB. Crop it or load it into memory first."
+        )
 
 
 def current_section(viewer, image):
@@ -48,6 +60,18 @@ def move_to(viewer, image, coords):
         viewer.dims.set_point(
             [axis + offset for axis, _ in section], [float(world[axis]) for axis, _ in section]
         )
+
+
+def center_on(viewer, image, coords):
+    """Move the camera to a pixel without changing the zoom."""
+    offset = viewer.dims.ndim - image.ndim
+    world = image.data_to_world(coords)
+    camera = viewer.scene.camera
+    center = list(camera.center)
+    for i, axis in enumerate(reversed(viewer.dims.displayed), 1):
+        if axis >= offset:
+            center[-i] = float(world[axis - offset])
+    camera.center = center
 
 
 def _geometry(image):
@@ -94,12 +118,24 @@ class Overlays:
         self.markers = None
         self.mask = None
         self.wire = self.vertices = None
+        self.births = self.deaths = self.bar = None
+        self._plane = (None, None, None)
 
     def clear(self):
-        for layer in (self.markers, self.mask, self.wire, self.vertices):
+        for layer in (
+            self.markers,
+            self.mask,
+            self.wire,
+            self.vertices,
+            self.births,
+            self.deaths,
+            self.bar,
+        ):
             if layer is not None and layer in self.viewer.layers:
                 self.viewer.layers.remove(layer)
         self.markers = self.mask = self.wire = self.vertices = None
+        self.births = self.deaths = self.bar = None
+        self._plane = (None, None, None)
 
     def _add(self, layer):
         active = self.viewer.layers.selection.active
@@ -139,6 +175,95 @@ class Overlays:
             self.markers.features = {"role": roles}
             set_visible(self.markers, True)
 
+    def _show_points(self, layer, image, data, **style):
+        """Reuse one uniform layer, which stays fast with thousands of points."""
+        if not len(data):
+            set_visible(layer, False)
+            return layer
+        if layer is None or layer not in self.viewer.layers:
+            layer = Points(data, border_color="#10202c", **style, **_geometry(image))
+            layer.editable = False
+            self._add(layer)
+        else:
+            layer.data = data
+            layer.selected_data = set()
+            set_visible(layer, True)
+        return layer
+
+    def mark_all(self, image, result, rows):
+        """Mark the endpoints of the longest intervals among the given rows."""
+        if len(rows) > MARKED_PAIRS:
+            _, birth, death = result.pairs[rows, :3].T
+            rows = rows[np.argpartition(birth - death, MARKED_PAIRS)[:MARKED_PAIRS]]
+        creators = result.in_layer(result.creators[rows])
+        destroyers = result.in_layer(result.destroyers[rows])
+        style = {"size": 0.8, "canvas_size_limits": (5, 14), "border_width": 0.1, "opacity": 0.85}
+        self.births = self._show_points(
+            self.births,
+            image,
+            creators[np.all(creators >= 0, axis=1)],
+            name="PH · All births",
+            face_color=BIRTH_COLOR,
+            symbol="disc",
+            **style,
+        )
+        self.deaths = self._show_points(
+            self.deaths,
+            image,
+            destroyers[np.all(destroyers >= 0, axis=1)],
+            name="PH · All deaths",
+            face_color=DEATH_COLOR,
+            symbol="square",
+            **style,
+        )
+        return len(rows)
+
+    def mark_bar(self, image, endpoints):
+        """Mark the pixels that start and end a time bar on their own frames."""
+        if not endpoints:
+            set_visible(self.bar, False)
+            return
+        roles, points = zip(*endpoints, strict=True)
+        symbols = ["disc" if role == "start" else "square" for role in roles]
+        data = np.array(points, dtype=float)
+        if self.bar is None or self.bar not in self.viewer.layers:
+            self.bar = Points(
+                data,
+                name="PH · Time bar",
+                size=1.6,
+                canvas_size_limits=(20, 32),
+                face_color="transparent",
+                border_color=BAR_COLOR,
+                border_width=0.1,
+                symbol=symbols,
+                features={"role": roles},
+                **_geometry(image),
+            )
+            self.bar.editable = False
+            self._add(self.bar)
+        else:
+            self.bar.data = data
+            self.bar.symbol = symbols
+            self.bar.features = {"role": roles}
+            set_visible(self.bar, True)
+
+    def _read_plane(self, image, result, slices):
+        """Keep the filtration of one plane while only the threshold moves."""
+        owner, index, f = self._plane
+        if owner is result and index == slices:
+            return f
+        if result.field is not None:
+            # EDT is computed on the whole spatial array, never on a 2D crop.
+            field = result.field if result.frame is None else result.field[np.newaxis]
+            inner = slices if result.frame is None else (slice(None), *slices[1:])
+            f = field[inner]
+        elif result.mode == "binary":
+            f = np.asarray(image.data[slices]) != result.options.label
+        else:
+            f = to_filtration(image.data[slices], result.mode)
+        self._plane = (result, slices, f)
+        return f
+
     def show_mask(self, image, result, level, enabled):
         """Compute at most one plane. Singleton axes keep it in world space."""
         dims = self.viewer.dims
@@ -160,16 +285,16 @@ class Overlays:
             slices[axis] = slice(index, index + 1)
             translate[axis] += index * image.scale[axis]
 
-        if result.field is not None:
-            # EDT is computed on the whole spatial array, never on a 2D crop.
-            field = result.field if result.frame is None else result.field[np.newaxis]
-            if result.frame is not None:
-                slices[0] = slice(None)
-            f = field[tuple(slices)]
-        elif result.mode == "binary":
-            f = image.data[tuple(slices)] != result.options.label
-        else:
-            f = to_filtration(image.data[tuple(slices)], result.mode)
+        try:
+            f = self._read_plane(image, result, tuple(slices))
+        except Exception:
+            # Do not repeat a failed read of a lazy source for every threshold.
+            self._plane = (result, tuple(slices), None)
+            set_visible(self.mask, False)
+            raise
+        if f is None:
+            set_visible(self.mask, False)
+            return
         mask = (f <= level).astype(np.uint8)
 
         if self.mask is None or self.mask not in self.viewer.layers:

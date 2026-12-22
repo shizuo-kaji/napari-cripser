@@ -143,14 +143,14 @@ def test_discard_pending_barcode(qtbot, monkeypatch, change):
     _run(widget, qtbot)
     panel = widget.barcode
     started, finish = Event(), Event()
-    compute = _barcode.compute_barcode
+    compute = _barcode.locate_barcode
 
     def delayed(*args):
         started.set()
         assert finish.wait(10)
         return compute(*args)
 
-    monkeypatch.setattr(_barcode, "compute_barcode", delayed)
+    monkeypatch.setattr(_barcode, "locate_barcode", delayed)
     panel.run.click()
     try:
         qtbot.waitUntil(started.is_set)

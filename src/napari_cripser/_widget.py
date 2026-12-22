@@ -1,5 +1,11 @@
 """Interactive CubicalRipser Explorer dock."""
 
+from contextlib import closing
+from dataclasses import dataclass, replace
+from math import prod
+from threading import Event
+from weakref import WeakKeyDictionary
+
 import numpy as np
 from napari.layers import Image, Labels, Shapes
 from napari.qt.threading import create_worker
@@ -12,14 +18,19 @@ from ._analysis import (
     analyze,
     combine_frames,
     export_tables,
+    frame_plan,
+    is_lazy,
     iter_frames,
     original_level,
+    validate_spacing,
 )
+from ._compare import finite_points
 from ._controls import ExplorerUI, _number, _position
 from ._geometry import Rectangles
 from ._layers import (
     Overlays,
     _geometry,
+    center_on,
     check_source,
     current_section,
     move_to,
@@ -27,13 +38,27 @@ from ._layers import (
 )
 
 
-def _movie_worker(data, mode, construction, options):
-    """napari checks for cancellation after each yield."""
+def _movie_worker(data, mode, construction, options, stop):
+    """Return None after a stop, once the frames in progress have finished.
+
+    Quitting the napari worker instead would leave these frames running.
+    """
     frames = []
-    for frame in iter_frames(data, mode, construction, options):
-        frames.append(frame)
-        yield len(frames)
-    return combine_frames(frames)
+    with closing(iter_frames(data, mode, construction, options, stop.is_set)) as results:
+        for frame in results:
+            frames.append(frame)
+            yield len(frames)
+    return None if stop.is_set() else combine_frames(frames)
+
+
+@dataclass(frozen=True)
+class View:
+    """Display settings to restore when the same input is computed again."""
+
+    dimension: int
+    minimum: float
+    level: float
+    on_plane: bool
 
 
 class Explorer(ExplorerUI):
@@ -47,6 +72,11 @@ class Explorer(ExplorerUI):
         self.groups = self.group = self.row = None
         self._accept_result = False
         self._movie_length = 0
+        self._stop = Event()
+        # Settings by layer, then by filtration mode and time axis.
+        self._views = WeakKeyDictionary()
+        self._view_key = None
+        self._marked_rows = None
         self._closed = False
         self._images = []
         self.frames = None
@@ -59,6 +89,7 @@ class Explorer(ExplorerUI):
         self._timer = QTimer(self, singleShot=True, interval=25)
         self._timer.timeout.connect(self._refresh_plane)
         self._build()
+        self.summary.run.clicked.connect(self._note_history)
         self._listen(True)
         self._update_images()
         self._update_regions()
@@ -82,7 +113,6 @@ class Explorer(ExplorerUI):
             return
         events = self.image.events
         for event in (
-            events.data,
             events.scale,
             events.translate,
             events.rotate,
@@ -94,17 +124,28 @@ class Explorer(ExplorerUI):
                 event.connect(self._invalidate)
             else:
                 event.disconnect(self._invalidate)
+        callbacks = [(events.data, self._data_changed)]
         if isinstance(self.image, Labels):
-            for event, callback in (
+            callbacks += [
                 (events.selected_label, self._label_changed),
-                (events.paint, self._invalidate),
-                (events.labels_update, self._invalidate),
+                (events.paint, self._data_changed),
+                (events.labels_update, self._data_changed),
                 (events.set_data, self._check_label_history),
-            ):
-                if enabled:
-                    event.connect(callback)
-                else:
-                    event.disconnect(callback)
+            ]
+        for event, callback in callbacks:
+            if enabled:
+                event.connect(callback)
+            else:
+                event.disconnect(callback)
+
+    def _data_changed(self, event=None):
+        self.summary.reset()
+        resized = self.image.ndim != self._rank
+        if resized:
+            self._update_scope()
+        self._invalidate()
+        if resized:
+            self._update_regions()
 
     def _history_position(self):
         # napari 0.10.1 refreshes a Labels layer on undo/redo without emitting
@@ -113,10 +154,15 @@ class Explorer(ExplorerUI):
             len(getattr(self.image, key, ())) for key in ("_undo_history", "_redo_history")
         )
 
+    def _note_history(self):
+        # A finished brush stroke enters the history without another event.
+        self._history = self._history_position()
+
     def _check_label_history(self, event=None):
         # A normal change of slice also emits set_data and preserves the history.
-        if self._accept_result and self._history_position() != self._history_at_run:
-            self._invalidate()
+        if self._history_position() != self._history:
+            self._note_history()
+            self._data_changed()
 
     def _label_changed(self, event=None):
         self.label_id.setText(str(self.image.selected_label))
@@ -198,6 +244,10 @@ class Explorer(ExplorerUI):
                 )
             )
         self._images = images
+        # Only offer the example prominently before another image is opened.
+        others = any(self._sample_score(i) is None for i in images)
+        self.demo.setVisible(not others)
+        self.more.setVisible(others)
         with QSignalBlocker(self.sources):
             self.sources.clear()
             self.sources.addItems([layer.name for layer in images] or ["Open an image"])
@@ -215,6 +265,7 @@ class Explorer(ExplorerUI):
         self.region = None
         self.image = self._images[self.sources.currentIndex()] if self._images else None
         self._update_regions()
+        self._note_history()
         self._watch_image(True)
         sample = self._sample_score(self.image)
         if sample is not None:
@@ -227,15 +278,7 @@ class Explorer(ExplorerUI):
                     set_visible(layer, layer == self.image)
         labels = isinstance(self.image, Labels)
         self.label_panel.setVisible(labels)
-        rank = self.image.ndim if self.image is not None else 2
-        with QSignalBlocker(self.scope):
-            self.scope.clear()
-            self.scope.setVisible(rank in (3, 4))
-            self.scope.addItem("Full 4D" if rank == 4 else "Full volume", False)
-            if rank in (3, 4):
-                self.scope.addItem("Time · axis 0", True)
-                if rank == 4 or self.image.metadata.get("cripser_time"):
-                    self.scope.setCurrentIndex(1)
+        self._update_scope()
         with QSignalBlocker(self.mode), QSignalBlocker(self.construction):
             self.mode.clear()
             if labels:
@@ -260,6 +303,18 @@ class Explorer(ExplorerUI):
             self.construction.setCurrentIndex(int(sample is not None or labels))
         self.scaled.setVisible(False)
         self._invalidate()
+
+    def _update_scope(self):
+        """Offer the time axis that fits the number of dimensions."""
+        self._rank = rank = self.image.ndim if self.image is not None else 2
+        with QSignalBlocker(self.scope):
+            self.scope.clear()
+            self.scope.setVisible(rank in (3, 4))
+            self.scope.addItem("Full 4D" if rank == 4 else "Full volume", False)
+            if rank in (3, 4):
+                self.scope.addItem("Time · axis 0", True)
+                if rank == 4 or self.image.metadata.get("cripser_time"):
+                    self.scope.setCurrentIndex(1)
 
     @staticmethod
     def _sample_score(layer):
@@ -294,18 +349,17 @@ class Explorer(ExplorerUI):
                 raise ValueError("Enter a label ID.") from exc
             if self.mode.currentData() == "distance" and self.scaled.isChecked():
                 spacing = tuple(abs(float(v)) for v in self.image.scale[int(by_frame) :])
-                if not all(np.isfinite(s) and s > 0 for s in spacing):
-                    raise ValueError("Choose positive, finite spacing.")
+                validate_spacing(spacing, len(spacing))
         if by_frame:
             frame = dict(current_section(self.viewer, self.image) or ()).get(0, -1)
-            if not 0 <= frame < len(self.image.data):
+            if not 0 <= frame < self.image.data.shape[0]:
                 raise ValueError("Move to a frame on the axis 0 slider in an axis-aligned view.")
         return Options(label, spacing, self.representatives.isChecked(), by_frame)
 
     def _invalidate(self, event=None):
         self._accept_result = False
-        if self.worker is not None and self._movie_length:
-            self.worker.quit()
+        self._stop.set()
+        self._remember_view()
         self._timer.stop()
         self._region_timer.stop()
         self.result = self.groups = self.group = self.row = self.frames = None
@@ -320,19 +374,56 @@ class Explorer(ExplorerUI):
             self.cycle_model.reset(None, ())
         self.results.hide()
         self.movie.hide()
+        self._marked_rows = None
+        self.marked_info.hide()
         self.overlays.clear()
+        self.compare.release()
+        self.summary.setVisible(isinstance(self.image, Labels))
+        self.summary.configure(self._label_source())
         if self.image is not None:
-            rank = self.image.ndim - int(bool(self.scope.currentData()))
+            rank = self.image.ndim - int(self._by_frame)
             self.construction.setItemText(0, f"V · {2 * rank} neighbors")
             self.construction.setItemText(1, f"T · {3**rank - 1} neighbors")
         self._ready()
 
+    @property
+    def _by_frame(self):
+        return bool(self.scope.currentData())
+
+    def _label_source(self):
+        """The input of the table of all labels, or None for an unsupported layer."""
+        if not isinstance(self.image, Labels):
+            return None
+        try:
+            check_source(self.image, self._by_frame)
+        except (TypeError, ValueError):
+            return None
+        return self.image.data, "VT"[self.construction.currentIndex()], self._by_frame
+
+    def _remember_view(self):
+        if self.result is not None and self._view_key is not None:
+            layer, key = self._view_key
+            self._views.setdefault(layer, {})[key] = View(
+                self.dimension.currentIndex(),
+                self.min_life,
+                self.level,
+                self.on_plane.isChecked(),
+            )
+        self._view_key = None
+
     def _ready(self):
         self.compute.setEnabled(False)
-        self.demo.setEnabled(self.worker is None)
-        if self.barcode.worker is not None:
-            self.demo.setEnabled(False)
-            self.info.setText("Waiting for the zigzag computation to finish.")
+        # One computation at a time bounds the memory and the reads of a lazy source.
+        running, bars, labels = (
+            owner.worker is not None for owner in (self, self.barcode, self.summary)
+        )
+        self.demo.setEnabled(not (running or bars or labels))
+        self.demo_action.setEnabled(self.demo.isEnabled())
+        self.barcode.block(running or labels)
+        self.summary.block(running or bars)
+        if bars or labels:
+            task = "zigzag computation" if bars else "label count"
+            self.info.setText(f"Waiting for the {task} to finish.")
             return
         self.stop_movie.setVisible(bool(self._movie_length and self._accept_result))
         self.compute.setText("Computing…" if self.worker is not None else "Compute PH")
@@ -341,7 +432,7 @@ class Explorer(ExplorerUI):
                 self.info.setText(
                     "Computing independent frames…"
                     if self._accept_result
-                    else "Stopping after the current frame…"
+                    else "Stopping after the frames in progress…"
                 )
             else:
                 self.info.setText(
@@ -353,26 +444,30 @@ class Explorer(ExplorerUI):
             self.info.setText("Open an image, choose Labels, or try the sample.")
         else:
             try:
-                check_source(self.image)
+                check_source(self.image, self._by_frame)
                 opts = self._options()
             except (TypeError, ValueError) as exc:
                 self.info.setText(str(exc))
                 return
             data = self.image.data
             size = " × ".join(map(str, data.shape))
+            voxels = prod(data.shape)
             if opts.by_frame:
-                size += f" · {len(data)} frames"
-            elif data.ndim >= 3:
-                size += f" · full {data.ndim}D"
+                size += f" · {data.shape[0]} frames"
+            elif len(data.shape) >= 3:
+                size += f" · full {len(data.shape)}D"
+            if is_lazy(data):
+                size += " · read one frame at a time" if opts.by_frame else " · read on Compute"
             score = self._sample_score(self.image)
             if score is not None:
                 size += f" · Dice {score:.4f} at p ≥ 0.5"
-            if data.size * 8 >= 64 * 2**20:
-                if self.mode.currentData() == "distance":
-                    size += f" · {data.size * 8 / 2**20:.0f} MiB distance field + working memory"
-                else:
-                    count = data.size // len(data) if opts.by_frame else data.size
-                    size += f" · {count * 8 / 2**20:.0f} MiB input copy + PH memory"
+            distance = self.mode.currentData() == "distance"
+            if opts.by_frame and not distance:
+                # Only the frames computed at once are copied. All fields are kept.
+                voxels = voxels // data.shape[0] * frame_plan(data.shape, opts)[0]
+            if voxels * 8 >= 64 * 2**20:
+                need = "distance field + working memory" if distance else "input copy + PH memory"
+                size += f" · {voxels * 8 / 2**20:.0f} MiB {need}"
             if opts.representatives:
                 size += " · Cycles need extra memory. Start small."
             self.info.setText(size)
@@ -385,17 +480,22 @@ class Explorer(ExplorerUI):
             return
         options = self._options()
         self._invalidate()
-        self._history_at_run = self._history_position()
+        self._note_history()
         self._accept_result = True
-        self._movie_length = len(self.image.data) if options.by_frame else 0
-        self.worker = create_worker(
-            _movie_worker if options.by_frame else analyze,
+        self._movie_length = self.image.data.shape[0] if options.by_frame else 0
+        arguments = (
             self.image.data,
             self.mode.currentData(),
             "VT"[self.construction.currentIndex()],
             options,
-            _ignore_errors=True,
         )
+        if options.by_frame:
+            self._stop = Event()
+            self.worker = create_worker(
+                _movie_worker, *arguments, self._stop, _ignore_errors=True
+            )
+        else:
+            self.worker = create_worker(analyze, *arguments, _ignore_errors=True)
         if options.by_frame:
             self.worker.yielded.connect(self._progress)
         self.worker.returned.connect(self._receive)
@@ -440,30 +540,63 @@ class Explorer(ExplorerUI):
                     : len(result.shape)
                 ]
             )
-            self.dimension.setCurrentIndex(1)
-        with QSignalBlocker(self.on_plane):
-            self.on_plane.setChecked(False)
-        self.level = 0.0 if result.mode == "distance" else (result.low + result.high) / 2
-        self._dimension_changed()
+        key = (result.mode, self.frames is not None)
+        self._view_key = (self.image, key)
+        level = 0.0 if result.mode == "distance" else (result.low + result.high) / 2
+        view = self._views.get(self.image, {}).get(key) or View(1, 0.0, level, False)
+        # After a change of the values the old threshold can be out of range.
+        self.level = view.level if result.low <= view.level <= result.high else level
+        with QSignalBlocker(self.dimension), QSignalBlocker(self.on_plane):
+            self.dimension.setCurrentIndex(min(view.dimension, len(result.shape) - 1))
+            self.on_plane.setChecked(view.on_plane)
+        self.compare.add(self._run_name(), self.frames or (result,))
+        self._show_dimension(view.minimum)
+
+    def _run_name(self):
+        parts = [self.image.name, self.mode.currentText(), self.result.construction]
+        if self.result.options.label is not None:
+            parts.insert(1, f"ID {self.result.options.label}")
+        if self.frames is not None:
+            parts.append(f"{len(self.frames)} frames")
+        return " · ".join(parts)
 
     def _dimension_changed(self):
-        if self.result is None:
-            return
+        if self.result is not None:
+            self._show_dimension()
+
+    def _set_reference_counts(self):
+        reference = self.compare.reference
+        self.timeline.set_reference(
+            reference.results if reference is not None and self.frames is not None else (),
+            self.dimension.currentIndex(),
+        )
+
+    def _reference_changed(self):
+        if self.result is not None:
+            self._set_reference_counts()
+            self._filter()
+
+    def _show_dimension(self, minimum=0.0):
         frames = self.frames or (self.result,)
         dim = self.dimension.currentIndex()
         self.timeline.set_dimension(self.frames or (), dim)
+        self._set_reference_counts()
         self._max_life = 0.0
         for result in frames:
             dims, b, d = result.pairs[:, :3].T
             self._max_life = max(
                 self._max_life, np.max(d - b, where=(dims == dim) & np.isfinite(d), initial=0.0)
             )
-        self.min_life = 0.0
-        self.minimum.setText("0")
-        with QSignalBlocker(self.lifetime):
-            self.lifetime.setValue(0)
         self.lifetime.setEnabled(bool(self._max_life > 0))
+        self._show_minimum(minimum)
         self._refresh_plane(force=True)
+
+    def _show_minimum(self, value):
+        self.min_life = value
+        self.minimum.setText(_number(value))
+        with QSignalBlocker(self.lifetime):
+            fraction = min(1, value / self._max_life) if self._max_life else 0
+            self.lifetime.setValue(round(1000 * fraction))
 
     def _minimum_moved(self, value):
         self.min_life = self._max_life * (value / 1000)
@@ -478,10 +611,7 @@ class Explorer(ExplorerUI):
         except ValueError:
             self.minimum.setText(_number(self.min_life))
             return
-        self.min_life = value
-        with QSignalBlocker(self.lifetime):
-            fraction = min(1, value / self._max_life) if self._max_life else 0
-            self.lifetime.setValue(round(1000 * fraction))
+        self._show_minimum(value)
         self._filter()
 
     def _plane_changed(self, event=None):
@@ -508,9 +638,12 @@ class Explorer(ExplorerUI):
                 self.results.hide()
                 self.movie.hide()
                 self.overlays.clear()
+                self._marked_rows = None
                 self._ready()
                 return
             if t != self.result.frame or self.movie.isHidden():
+                if self.movie.isHidden():
+                    self.barcode.locate_selected()
                 self.result = self.frames[t]
                 self.row = self._cycle_key = None
                 force = True
@@ -550,15 +683,36 @@ class Explorer(ExplorerUI):
                 if roi.maps
                 else "Draw a rectangle in the selected Shapes layer."
             )
-        rows = self.result.select(
+        filters = (
             self.dimension.currentIndex(),
             self.min_life,
             self.section if self.on_plane.isChecked() else (),
             roi,
         )
+        rows = self.result.select(*filters)
         self.filtered = rows
         self.groups = Groups.collect(self.result, rows)
-        self.diagram.plot_groups(self.groups, self.result.low, self.result.high)
+        reference = self.compare.at(self.result.frame)
+        if reference is None:
+            self.diagram.plot_groups(self.groups, self.result.low, self.result.high)
+            self.compare.set_points(None, None)
+        else:
+            if reference.shape == self.result.shape:
+                # An image used for all frames has no time coordinate of its own.
+                placed = replace(reference, frame=self.result.frame)
+                reference_rows = placed.select(*filters)
+            else:
+                reference_rows = reference.select(*filters[:2])
+            self.diagram.plot_groups(
+                self.groups,
+                self.result.low,
+                self.result.high,
+                Groups.collect(reference, reference_rows).points,
+                (reference.low, reference.high),
+            )
+            self.compare.set_points(
+                finite_points(self.result, rows), finite_points(reference, reference_rows)
+            )
         self.save.setEnabled(bool(len(rows)))
         if len(rows):
             match = np.flatnonzero(self.groups.rows == self.row) if self.row is not None else []
@@ -732,16 +886,61 @@ class Explorer(ExplorerUI):
         self.scale_text.setToolTip(f"Input threshold {level!r} · Filtration t = {self.level!r}")
         self._update_mask()
         self._highlight()
+        self._mark_all()
+
+    def _mark_all(self, choice=None):
+        """Mark many endpoints at once, only when the set of pairs has changed."""
+        if self.result is None or self.filtered is None:
+            return
+        rows = self.filtered[:0]
+        if self.marked.currentIndex() == 1:
+            rows = self.filtered
+        elif self.marked.currentIndex() == 2:
+            birth, death = self.result.pairs[self.filtered, 1:3].T
+            rows = self.filtered[(birth <= self.level) & (self.level < death)]
+        frame = self.result.frame
+        if (
+            self._marked_rows is not None
+            and self._marked_rows[0] == frame
+            and np.array_equal(self._marked_rows[1], rows)
+        ):
+            return
+        self._marked_rows = (frame, rows)
+        shown = self.overlays.mark_all(self.image, self.result, rows)
+        self.marked_info.setText(f"Marking the {shown:,} longest of {len(rows):,} pairs.")
+        self.marked_info.setVisible(shown < len(rows))
+
+    def _mark_bar(self, endpoints):
+        self.overlays.mark_bar(self.image, endpoints)
+
+    def _show_label(self, row):
+        """Select a label from the table and move the view to one of its pixels."""
+        table = self.summary.table
+        if table is None or self.image is None:
+            return
+        label = int(table.columns["label"][row])
+        coords = table.points[row]
+        self.image.selected_label = label
+        self.label_id.setText(str(label))
+        move_to(self.viewer, self.image, coords)
+        center_on(self.viewer, self.image, coords)
 
     def _update_mask(self):
-        self.overlays.show_mask(
-            self.image,
-            self.result,
-            self.level,
-            self.show_threshold.isChecked(),
-        )
+        try:
+            self.overlays.show_mask(
+                self.image,
+                self.result,
+                self.level,
+                self.show_threshold.isChecked(),
+            )
+        except Exception as exc:
+            # The plane of a lazy source is read again and can fail in any way.
+            if not is_lazy(self.image.data):
+                raise
+            self.info.setText(f"The mask is hidden, since this plane cannot be read. {exc}")
 
     def _highlight(self):
+        self.compare.show_counts(self.result, self.level)
         if self.frames is not None:
             count = self.timeline.at(self.level, self.result.frame)
             self.barcode.sync(
@@ -805,6 +1004,8 @@ class Explorer(ExplorerUI):
         self._invalidate()
         self.image = None
         self._images.clear()
+        self.summary.configure(None)
+        self.compare.reset()
 
     def closeEvent(self, event):
         self._detach()

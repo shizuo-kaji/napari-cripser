@@ -10,11 +10,13 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -25,6 +27,7 @@ from ._layers import (
     BIRTH_COLOR,
     DEATH_COLOR,
 )
+from ._panels import ComparePanel, LabelPanel
 from ._timeline import Timeline
 
 
@@ -105,7 +108,23 @@ class ExplorerUI(QScrollArea):
         self.sources.currentIndexChanged.connect(self._choose_source)
         self.demo = QPushButton("Try Same Dice")
         self.demo.clicked.connect(self._demo)
-        panel.addLayout(_row(self.sources, self.demo))
+        # The same action stays within reach after another image is opened.
+        self.more = QToolButton()
+        self.more.setText("More")
+        self.more.setToolTip("More actions")
+        # The theme draws its menu arrow over the text.
+        self.more.setStyleSheet(
+            "QToolButton {background:#414851; padding:3px 8px; border-radius:2px;}"
+            "QToolButton::menu-indicator {image:none; width:0px;}"
+        )
+        self.more.setAccessibleName("More actions")
+        self.more.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.more)
+        self.demo_action = menu.addAction("Try Same Dice")
+        self.demo_action.triggered.connect(self._demo)
+        self.more.setMenu(menu)
+        self.more.hide()
+        panel.addLayout(_row(self.sources, self.demo, self.more))
         self.mode = _selector()
         self.mode.setAccessibleName("Order of pixel values")
         self.mode.currentIndexChanged.connect(self._mode_changed)
@@ -148,7 +167,9 @@ class ExplorerUI(QScrollArea):
         )
         self.compute.clicked.connect(self._run)
         self.stop_movie = QPushButton("Stop")
-        self.stop_movie.setToolTip("Finish the current frame and discard the incomplete series.")
+        self.stop_movie.setToolTip(
+            "Finish the frames in progress and discard the incomplete series."
+        )
         self.stop_movie.clicked.connect(self._invalidate)
         self.stop_movie.hide()
         panel.addLayout(_row(self.compute, self.stop_movie))
@@ -156,6 +177,11 @@ class ExplorerUI(QScrollArea):
         self.info.setWordWrap(True)
         self.info.setTextFormat(Qt.PlainText)
         panel.addWidget(self.info)
+        self.summary = LabelPanel()
+        self.summary.picked.connect(self._show_label)
+        self.summary.busy_changed.connect(self._ready)
+        self.summary.hide()
+        panel.addWidget(self.summary)
 
         self.movie = QWidget()
         movie_panel = QVBoxLayout(self.movie)
@@ -175,6 +201,7 @@ class ExplorerUI(QScrollArea):
         self.barcode.bars.plot_margins.connect(self.timeline.set_plot_margins)
         self.barcode.bars.picked.connect(self._jump_frame)
         self.barcode.busy_changed.connect(self._ready)
+        self.barcode.located.connect(self._mark_bar)
         movie_panel.addWidget(self.barcode)
         self.movie.hide()
         panel.addWidget(self.movie)
@@ -191,10 +218,7 @@ class ExplorerUI(QScrollArea):
             "Keep pairs with either endpoint on this slice of the full volume."
         )
         self.on_plane.toggled.connect(self._filter)
-        self.save = QPushButton("CSV")
-        self.save.setToolTip("Export all filtered rows, including intervals not alive at t")
-        self.save.clicked.connect(lambda: self._save())
-        body.addLayout(_row(self.dimension, self.on_plane, self.save))
+        body.addLayout(_row(self.dimension, self.on_plane))
 
         self.roi = _selector()
         self.roi.setAccessibleName("Rectangle filter from a Shapes layer")
@@ -225,7 +249,14 @@ class ExplorerUI(QScrollArea):
         body.addWidget(self.diagram, 1)
         self.stats = QLabel()
         self.stats.setWordWrap(True)
-        body.addWidget(self.stats)
+        self.save = QPushButton("Filtered CSV")
+        self.save.setToolTip("Export all filtered rows, including intervals not alive at t")
+        self.save.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.save.clicked.connect(lambda: self._save())
+        body.addLayout(_row(self.stats, self.save))
+        self.compare = ComparePanel()
+        self.compare.changed.connect(self._reference_changed)
+        body.addWidget(self.compare)
 
         self.threshold = _slider()
         self.threshold.setAccessibleName("Filtration threshold")
@@ -240,6 +271,18 @@ class ExplorerUI(QScrollArea):
         self.show_threshold.toggled.connect(self._update_level)
         self.scale_text = QLabel()
         body.addLayout(_row(self.show_threshold, self.scale_text))
+        self.marked = _selector()
+        self.marked.setAccessibleName("Endpoints shown on the image")
+        self.marked.addItems(["Selected pair", "All filtered pairs", "Filtered pairs alive at t"])
+        self.marked.setToolTip(
+            "Mark the selected pair alone or together with many smaller endpoints."
+        )
+        self.marked.currentIndexChanged.connect(self._mark_all)
+        body.addLayout(_row(QLabel("Endpoints"), self.marked))
+        self.marked_info = QLabel()
+        self.marked_info.setWordWrap(True)
+        self.marked_info.hide()
+        body.addWidget(self.marked_info)
 
         self.details = QWidget()
         body.addWidget(self.details)
