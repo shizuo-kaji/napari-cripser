@@ -6,8 +6,15 @@ diagrams with [CubicalRipser](https://shizuo-kaji.github.io/CubicalRipser/)
 and links each point to the pixels or voxels where the corresponding connected
 component, loop or cavity appears and disappears. Representative cycles can be
 displayed on the image, results can be compared with earlier ones, and changes
-over time can be summarized with zigzag barcodes. For segmentations, the plugin
-lists the Betti numbers of all labels.
+over time can be summarized with zigzag barcodes. A curve of the living
+intervals helps to choose a threshold, and drawn shapes or a painted mask select
+a region. A map shows where long intervals are concentrated in a noisy image or
+volume. For segmentations, the plugin lists the Betti numbers of all labels.
+
+![A loop of a retinal vessel mask, drawn in yellow in the napari viewer, with its persistence diagram in the dock.](https://shizuo-kaji.github.io/napari-cripser/images/retina.png)
+
+The [website](https://shizuo-kaji.github.io/napari-cripser/) contains an
+interactive diagram of this image, a tutorial and the manual.
 
 ## Installation
 
@@ -42,7 +49,7 @@ The plugin accepts single-scale Image and Labels layers in two to four
 dimensions, backed by NumPy or lazy arrays. Cycle and zigzag computations are
 optional and can require substantial memory. The computations can also be called
 from Python scripts. The
-[documentation](https://github.com/shizuo-kaji/napari-cripser#readme) describes
-the controls, data conventions and CSV output.
+[manual](https://shizuo-kaji.github.io/napari-cripser/manual.html) describes the
+controls, data conventions and CSV output.
 
 The plugin code is distributed under the MIT license.

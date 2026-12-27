@@ -1,0 +1,236 @@
+<main id="main">
+  <section class="hero" aria-labelledby="headline">
+    <div class="layout">
+      <div class="intro">
+        <h1 id="headline">Click a point.<br><em>See the loop.</em></h1>
+        <div>
+          <p>CubicalRipser Explorer is a <a href="https://napari.org/">napari</a> plugin for
+            persistent homology. Each point of a diagram leads to the pixels or voxels where a
+            component, loop or cavity appears and disappears.</p>
+          <div class="actions">
+            <a class="primary" href="#start">Get started <span aria-hidden="true">→</span></a>
+            <a href="manual.html">Read the manual</a>
+          </div>
+        </div>
+      </div>
+      <figure class="viewer">
+        <img class="fallback" src="images/retina.png" width="1440" height="1040" alt="A loop of a vessel mask drawn in yellow in the napari viewer, with its persistence diagram in the dock.">
+        <div class="interactive window">
+          <div class="stage">
+            <canvas width="140" height="110" role="img" aria-label="Retinal vessels. Pixels with values up to the threshold are blue."></canvas>
+            <svg viewBox="-.5 -.5 140 110" aria-hidden="true">
+              <path class="cycle"/>
+              <path class="births"/><path class="deaths"/>
+              <rect class="death" x="-1.9" y="-1.9" width="3.8" height="3.8"/>
+              <circle class="birth" r="2.1"/>
+            </svg>
+            <span class="layer-name">Retina contrast</span>
+          </div>
+          <div class="dock">
+            <div class="dock-row">
+              <div class="views" role="group" aria-label="Dimension">
+                <button type="button" aria-pressed="false" data-dim="0">H₀ components</button>
+                <button type="button" aria-pressed="true" data-dim="1">H₁ loops</button>
+              </div>
+              <div class="stepper" role="group" aria-label="Pairs by lifetime">
+                <button type="button" class="step" data-step="-1" aria-label="Longer interval">‹</button>
+                <output id="rank"></output>
+                <button type="button" class="step" data-step="1" aria-label="Shorter interval">›</button>
+              </div>
+            </div>
+            <svg class="plot" viewBox="0 0 480 236" role="img" aria-labelledby="plot-title">
+              <title id="plot-title">Persistence diagram. Click a point to select it.</title>
+              <rect class="alive-area"/>
+              <g class="grid"></g>
+              <path class="diagonal"/>
+              <path class="limits"/>
+              <path class="points"/><path class="points living"/>
+              <circle class="hover" r="8" visibility="hidden"/>
+              <circle class="chosen" r="9"/>
+            </svg>
+            <dl class="pair">
+              <div><dt class="is-birth">Birth</dt><dd id="birth"></dd><dd><button type="button" data-set="0" aria-label="Set t to the birth">Set t</button></dd></div>
+              <div><dt class="is-death">Death</dt><dd id="death"></dd><dd><button type="button" data-set="1" aria-label="Set t to the death">Set t</button></dd></div>
+            </dl>
+            <div class="sliders">
+              <label for="minimum">Min lifetime</label>
+              <input id="minimum" type="range" min="0" max="4100" step="50" value="0" autocomplete="off">
+              <span class="value" id="minimum-value"></span>
+              <span>Alive</span>
+              <svg class="curve" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path/></svg>
+              <span class="value" id="alive"></span>
+              <label for="level">f ≤ t</label>
+              <input id="level" type="range" min="-4500" max="3120" step="1" value="-1105" autocomplete="off">
+              <span class="value" id="level-value"></span>
+            </div>
+            <div class="dock-row">
+              <button class="play" type="button" aria-label="Sweep the threshold">
+                <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path class="play-symbol" d="M5 2.6 17 10 5 17.4Z"/><path class="pause-symbol" d="M4 3h4v14H4zM12 3h4v14h-4z"/></svg>
+              </button>
+              <div class="views" role="group" aria-label="Endpoints">
+                <button type="button" aria-pressed="true" data-show="pair">Selected</button>
+                <button type="button" aria-pressed="false" data-show="all">All pairs</button>
+                <button type="button" aria-pressed="false" data-show="map">Lifetime map</button>
+              </div>
+              <label class="check"><input type="checkbox" id="mask" checked> Mask</label>
+            </div>
+          </div>
+        </div>
+        <figcaption>Dark vessels in a crop of a retinal photograph, 110 × 140 pixels. This page
+          replays results computed with the plugin, which has similar controls for your own images.
+          Photograph by <a href="tutorial.html#source-and-rights">Mikael Häggström</a>, CC0.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="contact layout" aria-labelledby="contact-title">
+    <div class="explanation">
+      <h2 id="contact-title">One pixel decides the&nbsp;count.</h2>
+      <p>This vessel mask has a loop if diagonal neighbors are connected (T), and none if only
+        sides connect (V). The diagram above leads to the pixel where the two sides meet, at row
+        <strong>81</strong> and column <strong>30</strong>. Paint it, and both conventions agree.</p>
+      <figure class="paint" hidden>
+        <div class="cells" aria-hidden="true"></div>
+        <div class="paint-side">
+          <table>
+            <thead><tr><th scope="col">Neighbors</th><th scope="col">Loops</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">V, sides</th><td data-count="V"></td></tr>
+              <tr><th scope="row">T, also corners</th><td data-count="T"></td></tr>
+            </tbody>
+          </table>
+          <button type="button">Paint (81, 30)</button>
+        </div>
+      </figure>
+      <a class="arrow" href="tutorial.html">Follow the tutorial</a>
+    </div>
+    <figure class="video">
+      <video controls preload="none" playsinline poster="poster.jpg" width="1600" height="1000" src="retina.mp4" aria-label="The tutorial in napari, with English captions"></video>
+      <figcaption>The same steps in napari, recorded with an earlier version of the dock. 60 seconds,
+        English captions, no sound.</figcaption>
+    </figure>
+  </section>
+
+  <section class="movies" aria-labelledby="movies-title">
+    <div class="layout">
+      <div class="explanation">
+        <h2 id="movies-title">Same counts, different histories.</h2>
+        <p>Both movies have one hole in each of their four frames. In the first, it stays. In the
+          second, it is filled while another one opens. The loop counts are equal, and the zigzag
+          barcodes are not.</p>
+        <a class="arrow" href="manual.html#compare-two-movies-with-one-hole-per-frame">Zigzag barcodes in the manual</a>
+      </div>
+      <figure>
+        {movies}
+        <figcaption>
+          <div class="views" role="group" aria-label="Connection of consecutive frames">
+            <button type="button" aria-pressed="true" data-connect="union">Union</button>
+            <button type="button" aria-pressed="false" data-connect="intersection">Intersection</button>
+          </div>
+          <span>Orange bars are H₁ classes at t = 0.5. Position 1.5 is the connection between frames 1 and 2.</span>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="gallery layout" aria-labelledby="gallery-title">
+    <h2 id="gallery-title">More ways to read a&nbsp;diagram</h2>
+    <div class="panels">
+      <article id="compare">
+        <h3>Compare two results</h3>
+        <p>An earlier result is drawn as white diamonds, with its Betti numbers and the
+          2-Wasserstein distance. These two probability maps have the same Dice score of 0.9796.
+          Their holes have lifetimes 0.46 and 0.90.</p>
+        <a class="arrow" href="manual.html#compare-with-an-earlier-result">Compare</a>
+        <a class="shot" href="images/compare.png"><img src="images/compare.png" width="1440" height="1040" loading="lazy" alt="{compare}"></a>
+      </article>
+      <article id="map">
+        <h3>Map the lifetimes</h3>
+        <p>Red blocks show where long intervals are concentrated in a noisy image or volume. Here,
+          the vessel mask covers 9% of the image and contains 36% of the total lifetime.</p>
+        <a class="arrow" href="manual.html#map-the-lifetimes">Lifetime map</a>
+        <a class="shot" href="images/map.png"><img src="images/map.png" width="1440" height="1040" loading="lazy" alt="{map}"></a>
+      </article>
+      <article id="series">
+        <h3>Follow a movie</h3>
+        <p>A graph shows how many intervals are alive in each frame at the current threshold. A
+          click on it opens the frame. A movie of volumes can also be computed as one 4D complex.</p>
+        <a class="arrow" href="manual.html#diagram-and-image">Time series</a>
+        <a class="shot" href="images/series.png"><img src="images/series.png" width="1440" height="1160" loading="lazy" alt="{series}"></a>
+      </article>
+      <article id="region">
+        <h3>Choose a region</h3>
+        <p>Rectangles, ellipses, polygons and painted labels restrict the diagram to intervals
+          with an endpoint inside. For a segmentation, one table lists the Betti numbers of all
+          labels.</p>
+        <a class="arrow" href="manual.html#filter-by-location">Filter by location</a>
+        <a class="shot" href="images/explorer.png"><img src="images/explorer.png" width="1320" height="1030" loading="lazy" alt="{explorer}"></a>
+      </article>
+    </div>
+  </section>
+
+  <section class="start" id="start" aria-labelledby="start-title">
+    <div class="layout">
+      <div>
+        <h2 id="start-title">Get started</h2>
+        <ol>
+          <li><h3>Install</h3>
+            <p>Use a new environment with Python 3.11 or later. {note}</p>
+            <div class="install"><code>{install}</code><button class="copy" aria-label="Copy installation command" type="button">Copy</button></div></li>
+          <li><h3>Open the dock</h3>
+            <div class="install"><code>python -m napari -w napari-cripser</code><button class="copy" aria-label="Copy start command" type="button">Copy</button></div>
+            <p>In a running napari, choose <strong>Plugins → CubicalRipser Explorer</strong>.</p></li>
+          <li><h3>Compute a first diagram</h3>
+            <p>Click <strong>Try Same Dice</strong>, or open an image, select it in the dock and
+              click <strong>Compute PH</strong>.</p></li>
+        </ol>
+      </div>
+      <dl class="facts">
+        <div><dt>Input</dt><dd>Image and Labels layers in 2D to 4D, from NumPy or lazy arrays such as Dask and Zarr</dd></div>
+        <div><dt>Homology</dt><dd>H₀ to H₃ over F₂ with either neighborhood, V or T, and representative cycles</dd></div>
+        <div><dt>Movies</dt><dd>Frame by frame, as one 4D complex, or as zigzag barcodes</dd></div>
+        <div><dt>Export</dt><dd>CSV tables of intervals, statistics, time bars and label counts</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="samples layout" aria-labelledby="samples-title">
+    <div class="explanation">
+      <h2 id="samples-title">Try it without your own data</h2>
+      <p>Six examples are installed with the plugin and work offline. They are listed under
+        <strong>File → Open Sample → CubicalRipser Explorer</strong>.</p>
+      <a class="arrow" href="manual.html#sample-data">Settings for each sample</a>
+    </div>
+    <div class="table-scroll" tabindex="0"><table>
+      <thead><tr><th scope="col">Sample</th><th scope="col">What it shows</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Retinal vessels (image + labels)</th><td>One painted pixel changes the number of loops.</td></tr>
+        <tr><th scope="row">Same counts, different histories</th><td>Two movies with equal counts and different time bars.</td></tr>
+        <tr><th scope="row">Same Dice, different hole lifetimes</th><td>Three predictions with one score and different topology.</td></tr>
+        <tr><th scope="row">Two loops, one diagram point</th><td>Two generators with the same interval.</td></tr>
+        <tr><th scope="row">Changing holes (Labels movie)</th><td>Between zero and three holes in seven frames.</td></tr>
+        <tr><th scope="row">Changing cavities (4D)</th><td>Cavities frame by frame, and as classes of one 4D complex.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section class="python layout" aria-labelledby="python-title">
+    <div class="explanation">
+      <h2 id="python-title">The same results from Python</h2>
+      <p>The main computations also run without a viewer and accept the same arrays. The plots and
+        features of CubicalRipser can be applied to their NumPy tables.</p>
+      <a class="arrow" href="manual.html#use-from-python">Use from Python</a>
+    </div>
+    {example}
+  </section>
+
+  <section class="credit layout" id="citation" aria-labelledby="citation-title">
+    <h2 id="citation-title">Cite CubicalRipser</h2>
+    <div>
+      <p>Shizuo Kaji, Takeki Sudo and Kazushi Ahara. <a href="https://arxiv.org/abs/2005.12692">Cubical Ripser: Software for computing persistent homology of image and volume data</a> (2020).</p>
+      <details><summary>BibTeX</summary>{citation}</details>
+    </div>
+  </section>
+</main>
+<script id="demo" type="application/json">{demo}</script>
+<script defer src="viewer.js" onerror="document.documentElement.classList.remove('js')"></script>

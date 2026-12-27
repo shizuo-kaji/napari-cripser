@@ -1,5 +1,6 @@
 name: napari-cripser
 display_name: CubicalRipser Explorer
+categories: ["Measurement", "Segmentation", "Visualization"]
 contributions:
   commands:
     - id: napari-cripser.explorer
