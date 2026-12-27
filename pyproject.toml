@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "napari-cripser"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Inspect persistent homology, representative cycles and zigzag barcodes in napari."
 authors = [{ name = "Shizuo Kaji" }]
 license = "MIT"

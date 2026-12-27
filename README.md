@@ -23,12 +23,11 @@ interactive diagram of the same image.
 
 The plugin requires Python 3.11 or later, napari and one Qt binding. It uses
 CubicalRipser 0.1.1 or later, which pip installs with it. In a new environment,
-first install `"napari[pyqt6]"` or `"napari[pyside6]"` with pip. Then, from a clone
-of this repository, run
+first install `"napari[pyqt6]"` or `"napari[pyside6]"` with pip. Then run
 
 ```sh
-python -X utf8 -m pip install .
-python -X utf8 -m napari -w napari-cripser
+python -m pip install napari-cripser
+python -m napari -w napari-cripser
 ```
 
 If napari was already running, restart it. The dock is available from
