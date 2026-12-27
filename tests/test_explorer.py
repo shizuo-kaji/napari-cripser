@@ -12,7 +12,7 @@ from npe2 import PluginManifest
 from qtpy.QtCore import QPoint, Qt
 
 from napari_cripser import _analysis, _widget
-from napari_cripser._geometry import Rectangles
+from napari_cripser._geometry import Region
 from napari_cripser._layers import current_section
 from napari_cripser._samples import cavities, same_dice, two_loops
 from napari_cripser._widget import Explorer
@@ -315,14 +315,488 @@ def test_rectangle_union_in_world_coordinates(dock):
     shapes.add_rectangles([[0, 4], [4, 8], [8, 4], [4, 0]])
     shapes.add_rectangles([[10, 10], [10, 16], [16, 16], [16, 10]])
     shapes.add_lines([[14, 2], [14, 5]])
-    region = Rectangles.from_layer(image, shapes)
-    assert len(region.maps) == 2
+    region = Region.from_layer(image, shapes)
+    assert len(region.areas) == 2
     probes = np.array([[0, 0, 2], [3, 2, 2], [3, 0, 0], [2, 7, 7], [3, 7, 2]])
     assert region.contains(probes).tolist() == [True, True, False, True, False]
     shapes.rotate = 90
-    rotated = Rectangles.from_layer(image, shapes)
+    rotated = Region.from_layer(image, shapes)
     # The rotated diamond still touches the positive x axis at its vertex.
     assert rotated.contains(probes).tolist() == [True, False, False, False, False]
+
+
+def test_ellipses_and_polygons_in_world_coordinates(dock):
+    image = dock.viewer.add_image(np.zeros((4, 15, 15)), scale=(2, 2, 2), translate=(3, 5, 7))
+    shapes = dock.viewer.add_shapes(ndim=3, scale=(2, 2, 2), translate=(3, 5, 7))
+    shapes.add_ellipses([[1, 2, 2], [1, 2, 10], [1, 6, 10], [1, 6, 2]])
+    shapes.add_polygons([[1, 9, 1], [1, 13, 1], [1, 13, 13], [1, 11, 5]])
+    region = Region.from_layer(image, shapes)
+    assert len(region.areas) == 2
+    grid = np.argwhere(np.ones((4, 15, 15)))
+    _, y, x = grid.T
+    ellipse = ((y - 4) / 2) ** 2 + ((x - 6) / 4) ** 2 <= 1
+    inside = region.contains(grid)
+    np.testing.assert_array_equal(inside & (y < 8), ellipse)
+    # Shapes extend through the hidden axis.
+    assert region.contains(
+        np.array([[0, 12, 3], [3, 12, 3], [0, 10, 9], [0, 9, 12]])
+    ).tolist() == [
+        True,
+        True,
+        False,
+        False,
+    ]
+
+
+SQUARE = np.array([[1, 1], [1, 5], [5, 5], [5, 1]], dtype=float)
+
+
+@pytest.mark.parametrize("vertices", [SQUARE, SQUARE[::-1]])
+@pytest.mark.parametrize("slope", [None, 0, 0.5])
+def test_polygon_equals_rectangle(dock, vertices, slope):
+    shape = (10, 10)
+    if slope is not None:
+        # A plane through the volume, tilted for a nonzero slope.
+        shape = (5, 10, 10)
+        vertices = np.insert(vertices, 0, 1 + slope * vertices[:, 0], axis=1)
+    image = dock.viewer.add_image(np.zeros(shape))
+    grid = np.argwhere(np.ones(shape))
+    inside = []
+    for kind in ("rectangle", "polygon"):
+        layer = dock.viewer.add_shapes([vertices], shape_type=kind, ndim=len(shape))
+        inside.append(Region.from_layer(image, layer).contains(grid))
+    np.testing.assert_array_equal(*inside)
+    if not slope:
+        assert np.count_nonzero(inside[1]) == 25 * (1 if slope is None else 5)
+
+
+def test_polygon_without_area_is_no_region(dock):
+    image = dock.viewer.add_image(np.zeros((9, 9)))
+    line = dock.viewer.add_shapes([[[0, 0], [1, 1], [2, 2]]], shape_type="polygon")
+    assert Region.from_layer(image, line).areas == []
+
+
+@pytest.mark.parametrize("scale, shift, size", [(2, 0, 2), (2, 0.5, 2), (1, 0.5, 1), (3, 0, 3)])
+def test_label_pixels_cover_equal_areas(dock, scale, shift, size):
+    image = dock.viewer.add_image(np.zeros((20, 20)))
+    grid = np.argwhere(np.ones((20, 20)))
+    for k in range(1, 5):
+        labels = np.zeros((6, 6), dtype=np.uint8)
+        labels[k, k] = 1
+        layer = dock.viewer.add_labels(labels, scale=(scale,) * 2, translate=(shift,) * 2)
+        assert Region.from_layer(image, layer).contains(grid).sum() == size**2
+
+
+@pytest.mark.parametrize("rank", [2, 3])
+def test_nonzero_labels_as_region(dock, qtbot, rank):
+    values = np.random.default_rng(3).random((5, 20, 24))
+    painted = np.zeros((10, 12) if rank == 2 else (5, 10, 12), dtype=np.uint8)
+    painted[..., 2:6, 3:9] = 4
+    scale = (2, 2) if rank == 2 else (1, 2, 2)
+    layer = dock.viewer.add_labels(painted, scale=scale, name="Cell")
+    image = dock.viewer.add_image(values)
+    dock.sources.setCurrentIndex(1)
+    assert dock.image is image and dock.roi.count() == 2
+    _run(dock, qtbot)
+    everything = dock.filtered
+    dock.roi.setCurrentIndex(1)
+    assert dock.region is layer and "Nonzero pixels" in dock.roi_info.text()
+    assert ("projected" in dock.roi_info.text()) == (rank == 2)
+
+    def expected():
+        mask = np.broadcast_to(layer.data, (5, 10, 12)) != 0
+        hit = np.zeros(len(everything), dtype=bool)
+        for points in (dock.result.creators, dock.result.destroyers):
+            p = points[everything].astype(int)
+            valid = p[:, 0] >= 0
+            y, x = (np.minimum((p[:, k] + 1) // 2, n) for k, n in ((1, 10), (2, 12)))
+            inside = valid & (y < 10) & (x < 12)
+            hit[inside] |= mask[p[inside, 0], y[inside], x[inside]]
+        return everything[hit]
+
+    np.testing.assert_array_equal(dock.filtered, expected())
+    before = len(dock.filtered)
+    result = dock.result
+    layer.brush_size = 1
+    added = np.zeros(painted.shape, dtype=bool)
+    added[..., 6:9, 3:9] = True
+    layer.data_setitem(np.nonzero(added), 1)
+    qtbot.waitUntil(lambda: len(dock.filtered) > before)
+    np.testing.assert_array_equal(dock.filtered, expected())
+    layer.undo()
+    qtbot.waitUntil(lambda: len(dock.filtered) == before)
+    # The diagram of the image itself is unchanged.
+    assert dock.result is result
+    layer.data = np.ones_like(painted)
+    qtbot.waitUntil(lambda: len(dock.filtered) > before)
+    np.testing.assert_array_equal(dock.filtered, expected())
+    layer.data = np.ones((2, 5, 10, 12), dtype=np.uint8)
+    assert dock.region is None and dock.roi.count() == 1
+    assert len(dock.filtered) == len(everything)
+    # Suitable data brings the layer back, and only a listed layer is offered.
+    layer.data = painted
+    assert dock.roi.count() == 2 and dock.region is None
+    layer.data = np.ones((2, 5, 10, 12), dtype=np.uint8)
+    assert dock.roi.count() == 1
+    dock.viewer.layers.remove(layer)
+    layer.data = painted
+    assert dock.roi.count() == 1 and len(dock.filtered) == len(everything)
+
+
+def test_undo_a_different_edit_of_a_region(dock, qtbot):
+    region = dock.viewer.add_labels(np.zeros((12, 12), dtype=np.uint8), name="Cell")
+    dock.viewer.add_image(np.random.default_rng(6).random((12, 12)))
+    _run(dock, qtbot)
+    dock.roi.setCurrentIndex(1)
+    assert dock.region is region and len(dock.filtered) == 0
+    for rows in (range(6), range(4, 12)):
+        # One stroke of the brush enters the history as a single edit.
+        with region.block_history():
+            for row in rows:
+                region.data_setitem((np.full(12, row), np.arange(12)), 1)
+        qtbot.waitUntil(lambda: len(dock.filtered) > 0)
+        region.undo()
+        qtbot.waitUntil(lambda: len(dock.filtered) == 0)
+
+
+def test_lazy_labels_are_no_region(dock):
+    da = pytest.importorskip("dask.array")
+    dock.viewer.add_labels(da.zeros((9, 9), dtype=np.uint8))
+    dock.viewer.add_image(np.zeros((9, 9)))
+    assert dock.roi.count() == 1
+
+
+def test_curve_of_living_intervals(dock, qtbot):
+    values = np.random.default_rng(5).random((40, 40))
+    dock.viewer.add_image(values)
+    _run(dock, qtbot)
+    curve, result = dock.curve, dock.result
+    positions = [0, 137, 500, 999, 1000]
+    assert len(curve.counts) == 1001
+    for position in positions:
+        dock.threshold.setValue(position)
+        assert curve.counts[position] == result.betti(dock.level)[1]
+        assert curve.frame == position
+    assert dock.level == result.high
+    assert dock.peak.text() == f"max {max(curve.counts):,}"
+    dock.show()
+    area = curve.contentsRect()
+    qtbot.mouseClick(curve, Qt.LeftButton, pos=QPoint(area.left() + area.width() // 4, 10))
+    assert abs(dock.threshold.value() - 250) < 10
+    level = dock.level
+    qtbot.mouseClick(curve, Qt.RightButton, pos=QPoint(area.left() + 5, 10))
+    assert dock.level == level
+    # An exact value between two positions is replaced by the clicked position.
+    position = dock.threshold.value()
+    exact = float(dock._level_at(position)) + 1e-6
+    dock.level_edit.setText(repr(exact))
+    dock.level_edit.editingFinished.emit()
+    assert dock.level == exact and dock.threshold.value() == position
+    curve.picked.emit(position)
+    assert dock.level == dock._level_at(position)
+    # The curve describes the intervals of the diagram.
+    dock.minimum.setText("0.2")
+    dock.minimum.editingFinished.emit()
+    birth, death = result.pairs[dock.filtered, 1:3].T
+    t = dock.level
+    assert curve.counts[dock.threshold.value()] == np.sum((birth <= t) & (t < death))
+    dock.viewer.add_image(np.ones((6, 6)))
+    _run(dock, qtbot)
+    dock.dimension.setCurrentIndex(0)
+    assert set(curve.counts) == {1} and not dock.threshold.isEnabled()
+
+
+def test_curve_of_a_reference(dock, qtbot):
+    for seed in (1, 2):
+        dock.viewer.add_image(np.random.default_rng(seed).random((20, 20)))
+        _run(dock, qtbot)
+    assert dock.curve.reference == []
+    dock.compare.choices.setCurrentIndex(1)
+    other = dock.compare.reference.results[0]
+    dock.threshold.setValue(420)
+    assert dock.curve.reference[420] == other.betti(dock.level)[1]
+    dock.curve.grab()
+
+
+def test_longest_pairs_and_statistics_file(dock, qtbot, tmp_path, monkeypatch):
+    dock.viewer.add_image(np.random.default_rng(6).random((30, 30)))
+    assert not dock.statistics_action.isEnabled()
+    _run(dock, qtbot)
+    dock.marked.setCurrentIndex(3)
+    birth, death = dock.result.pairs[dock.filtered, 1:3].T
+    longest = dock.filtered[np.argsort(birth - death, kind="stable")[:10]]
+    np.testing.assert_array_equal(dock.overlays.births.data, dock.result.creators[longest])
+    dock.dimension.setCurrentIndex(0)
+    assert len(dock.overlays.births.data) == 10 and len(dock.overlays.deaths.data) == 9
+    path = tmp_path / "statistics.csv"
+    monkeypatch.setattr(_widget.QFileDialog, "getSaveFileName", lambda *a: (str(path), "CSV"))
+    dock.statistics_action.trigger()
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["dimension"] for r in rows] == ["0", "1"] and "2 rows" in dock.info.text()
+    dock.viewer.layers.clear()
+    assert not dock.statistics_action.isEnabled()
+
+
+def _blocks(dock):
+    """Compare the map and its place in the world with the pixels of the image."""
+    layer, image = dock.overlays.map, dock.image
+    block = np.array(layer.metadata["block"])
+    assert layer.data.shape == tuple(-(-np.array(image.data.shape) // block))
+    for pixel in np.random.default_rng(0).integers(0, image.data.shape, (40, image.ndim)):
+        inside = layer.world_to_data(image.data_to_world(pixel))
+        np.testing.assert_array_equal(
+            np.rint(inside + 1e-6 * (inside % 1 == 0.5)), pixel // block
+        )
+    for extent in ("extent", "_extent_augmented"):
+        np.testing.assert_allclose(getattr(layer, extent).world, getattr(image, extent).world)
+
+
+@pytest.mark.parametrize("block", [0, 2, 3, 7])
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        {"scale": (2, 0.5), "translate": (-3, 8)},
+        {"scale": (-1, 2), "rotate": 30, "shear": [0.4], "translate": (5, 6)},
+        {"scale": (2, 3), "affine": [[0.8, -0.6, 4], [0.6, 0.8, -9], [0, 0, 1]]},
+    ],
+)
+def test_map_covers_its_pixels(dock, qtbot, block, geometry):
+    dock.viewer.add_image(np.random.default_rng(8).random((95, 71)), **geometry)
+    dock.block.setValue(block)
+    dock.marked.setCurrentIndex(4)
+    _run(dock, qtbot)
+    before = dock.viewer.layers.extent.world
+    _blocks(dock)
+    size = dock.overlays.map.metadata["block"][0]
+    assert size == (block or 4) and dock.map_info.text().startswith(f"{size} pixels · largest ")
+    dock.marked.setCurrentIndex(0)
+    dock.viewer.layers.remove(dock.overlays.map)
+    np.testing.assert_allclose(dock.viewer.layers.extent.world, before)
+
+
+def test_map_follows_the_filters(dock, qtbot):
+    volume = np.random.default_rng(9).random((9, 20, 31))
+    dock.viewer.add_image(volume, scale=(4, 1, 1))
+    _run(dock, qtbot)
+    slider = dock.viewer.dims.range[0]
+    assert dock.map_panel.isHidden() and dock.overlays.map is None
+    dock.marked.setCurrentIndex(4)
+    layer = dock.overlays.map
+    names = [i.name for i in dock.viewer.layers]
+    assert names[1:] == ["PH · Threshold", "PH · Lifetime map", "PH · Endpoints"]
+    assert dock.viewer.layers.selection.active is dock.image and layer not in dock._images
+    assert not dock.map_panel.isHidden()
+
+    def check():
+        block = layer.metadata["block"][0]
+        expected = dock.result.lifetime_map(dock.dimension.currentIndex(), dock.filtered, block)
+        np.testing.assert_array_equal(layer.data, expected)
+        assert layer.visible and layer.contrast_limits == [0, expected.max()]
+        assert layer.contrast_limits_range == [0, expected.max()]
+        return len(dock.filtered)
+
+    counts = [check()]
+    dock.block.setValue(4)
+    layer = dock.overlays.map
+    _blocks(dock)
+    assert dock.viewer.dims.range[0] == slider and check() == counts[0]
+    dock.minimum.setText("0.3")
+    dock.minimum.editingFinished.emit()
+    counts.append(check())
+    dock.on_plane.setChecked(True)
+    counts.append(check())
+    assert counts[0] > counts[1] > counts[2]
+    before = layer.data.copy()
+    dock.viewer.dims.set_point(0, 4 * 7)
+    qtbot.waitUntil(lambda: dock.section == ((0, 7),))
+    check()
+    assert not np.array_equal(layer.data, before)
+    dock.on_plane.setChecked(False)
+    dock.draw_roi.click()
+    dock.region.add_rectangles([[7, 2, 2], [7, 2, 18], [7, 12, 18], [7, 12, 2]])
+    assert not len(dock.filtered) and not layer.visible
+    qtbot.waitUntil(lambda: 0 < len(dock.filtered) < counts[1])
+    check()
+    dock.dimension.setCurrentIndex(0)
+    check()
+    # The threshold does not matter for the map.
+    data = layer.data
+    dock.threshold.setValue(300)
+    assert layer.data is data
+    dock.viewer.dims.ndisplay = 3
+    qtbot.waitUntil(lambda: dock.section == ())
+    check()
+    dock.minimum.setText("5")
+    dock.minimum.editingFinished.emit()
+    assert not layer.visible and dock.map_info.text() == "No finite intervals"
+    assert not layer.data.any()
+    dock.minimum.setText("0")
+    dock.minimum.editingFinished.emit()
+    check()
+    dock.marked.setCurrentIndex(1)
+    assert not layer.visible and dock.map_panel.isHidden() and dock.overlays.births.visible
+    dock.marked.setCurrentIndex(4)
+    check()
+    assert not dock.overlays.births.visible
+    dock.close()
+    assert all(not i.name.startswith("PH ·") for i in dock.viewer.layers)
+
+
+@pytest.mark.parametrize("shape", [(5, 40, 30), (4, 9, 12, 10)])
+def test_map_of_a_movie(dock, qtbot, monkeypatch, shape):
+    movie = np.random.default_rng(3).random(shape).astype(np.float32)
+    movie[1:] *= np.linspace(0.2, 1, shape[0] - 1).reshape(-1, *(1,) * (len(shape) - 1))
+    dock.viewer.add_image(movie, rgb=False, scale=(3, *(2,) * (len(shape) - 1)))
+    dock.scope.setCurrentIndex(1)
+    dock.block.setValue(4)
+    _run(dock, qtbot)
+    dock.marked.setCurrentIndex(4)
+    calls = []
+    compute = _analysis.Result.lifetime_map
+    monkeypatch.setattr(
+        _analysis.Result, "lifetime_map", lambda *a: calls.append(1) or compute(*a)
+    )
+    _blocks(dock)
+
+    def check(section=()):
+        dim, least = dock.dimension.currentIndex(), dock.min_life
+        expected = [compute(r, dim, r.select(dim, least, section), 4) for r in dock.frames]
+        layer = dock.overlays.map
+        np.testing.assert_array_equal(layer.data, expected)
+        # All frames have the same colors.
+        assert layer.contrast_limits == [0, np.max(expected)] and layer.visible
+
+    check()
+    assert dock.result.frame != 0
+    dock.frame.setValue(0)
+    qtbot.waitUntil(lambda: dock.result.frame == 0)
+    check()
+    assert not calls
+    dock.minimum.setText("0.2")
+    dock.minimum.editingFinished.emit()
+    check()
+    assert len(calls) == shape[0]
+    if len(shape) == 4:
+        dock.on_plane.setChecked(True)
+        plane = dict(dock.section)[1]
+        check([(1, plane)])
+        calls.clear()
+        dock.frame.setValue(2)
+        qtbot.waitUntil(lambda: dock.result.frame == 2)
+        check([(1, plane)])
+        assert not calls
+        dock.on_plane.setChecked(False)
+    # The map returns with the movie after a change of the hidden axis.
+    order = dock.viewer.dims.order
+    dock.viewer.dims.order = (1, 0, *order[2:])[::-1]
+    qtbot.waitUntil(dock.movie.isHidden)
+    assert dock.overlays.map is None
+    dock.viewer.dims.order = order
+    qtbot.waitUntil(lambda: not dock.movie.isHidden())
+    check()
+
+
+def test_map_follows_a_region_that_moves(dock, qtbot):
+    movie = np.random.default_rng(4).random((3, 24, 24)).astype(np.float32)
+    painted = np.zeros(movie.shape, dtype=np.uint8)
+    painted[1, 4:12, 4:12] = painted[2, 12:20, 12:20] = 1
+    region = dock.viewer.add_labels(painted)
+    dock.viewer.add_image(movie, rgb=False)
+    dock.scope.setCurrentIndex(1)
+    dock.marked.setCurrentIndex(4)
+    dock.block.setValue(1)
+    dock.viewer.dims.set_point(0, 0)
+    _run(dock, qtbot)
+    dock.roi.setCurrentIndex(1)
+
+    def check():
+        for r, sums in zip(dock.frames, dock.overlays.map.data, strict=True):
+            hit = [
+                any(p[0] >= 0 and region.data[(r.frame, *p.astype(int))] for p in ends)
+                for ends in zip(r.creators, r.destroyers, strict=True)
+            ]
+            rows = np.flatnonzero(np.array(hit) & (r.pairs[:, 0] == 1))
+            np.testing.assert_array_equal(sums, r.lifetime_map(1, rows))
+
+    # The region is empty in the current frame, but not in the others.
+    assert dock.result.frame == 0 and not len(dock.filtered) and dock.overlays.map.visible
+    check()
+    region.data_setitem((np.array([0]), np.array([5]), np.array([5])), 1)
+    region.paint((0, 10, 10), 1)
+    # A change of the block does not wait for the region, which follows soon.
+    dock.block.setValue(2)
+    dock.block.setValue(1)
+    qtbot.waitUntil(lambda: len(dock.filtered) > 0)
+    check()
+    # napari sends no event at all when an edit of a hidden layer is undone.
+    region.visible = False
+    region.undo()
+    dock.frame.setValue(1)
+    qtbot.waitUntil(lambda: dock.result.frame == 1)
+    check()
+
+
+def test_new_type_of_a_shape(dock, qtbot):
+    dock.viewer.add_image(np.random.default_rng(2).random((24, 24)))
+    _run(dock, qtbot)
+    dock.marked.setCurrentIndex(4)
+    dock.block.setValue(1)
+    dock.draw_roi.click()
+    dock.region.add_rectangles([[0, 0], [0, 23], [23, 23], [23, 0]])
+    qtbot.waitUntil(lambda: len(dock.filtered) > 0)
+    count = len(dock.filtered)
+    dock.region.shape_type = ["ellipse"]
+    qtbot.waitUntil(lambda: len(dock.filtered) < count)
+    roi = Region.from_layer(dock.image, dock.region)
+    np.testing.assert_array_equal(dock.filtered, dock.result.select(1, roi=roi))
+    expected = dock.result.lifetime_map(1, dock.filtered)
+    np.testing.assert_array_equal(dock.overlays.map.data, expected)
+
+
+def test_input_with_new_axes_below_a_region(dock, qtbot):
+    dock.viewer.add_labels(np.zeros((3, 9, 9), dtype=np.uint8))
+    labels = np.random.default_rng(1).integers(0, 2, (3, 9, 9)).astype(np.uint8)
+    layer = dock.viewer.add_labels(labels)
+    dock.roi.setCurrentIndex(1)
+    _run(dock, qtbot)
+    assert not len(dock.filtered) and dock.overlays.markers is None
+    # The region has too many axes now, and the old result is not filtered again.
+    layer.data = labels[1]
+    assert dock.region is None and dock.result is None and dock.roi.count() == 1
+    _run(dock, qtbot)
+
+
+def test_closed_dock_releases_the_region(dock, qtbot):
+    painted = np.ones((9, 9), dtype=np.uint8)
+    layer = dock.viewer.add_labels(painted)
+    dock.viewer.add_image(np.random.default_rng(1).random((9, 9)))
+    _run(dock, qtbot)
+    dock.roi.setCurrentIndex(1)
+    assert dock._filters[-1] is not None
+    dock.viewer.layers.remove(layer)
+    dock.close()
+    assert dock._filters is None and dock._roi is None
+
+
+def test_areas_lie_below_all_marks(dock, qtbot):
+    image = dock.viewer.add_image(np.random.default_rng(3).random((8, 9)))
+    _run(dock, qtbot)
+    dock.overlays.clear()
+    dock.overlays.mark_bar(image, [("start", (2, 3))])
+    dock.marked.setCurrentIndex(4)
+    dock._set_level(0.4)
+    names = [layer.name for layer in dock.viewer.layers]
+    assert names[1:] == ["PH · Threshold", "PH · Lifetime map", "PH · Time bar"]
+
+
+def test_map_of_a_constant_image(dock, qtbot):
+    dock.viewer.add_image(np.ones((6, 7)))
+    dock.marked.setCurrentIndex(4)
+    _run(dock, qtbot)
+    for dim in (0, 1):
+        dock.dimension.setCurrentIndex(dim)
+        assert dock.overlays.map is None and dock.map_info.text() == "No finite intervals"
 
 
 def test_label_controls_scale_paint_and_switch(dock, qtbot):

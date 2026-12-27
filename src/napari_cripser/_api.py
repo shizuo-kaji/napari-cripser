@@ -31,7 +31,8 @@ def analyze(
     spacing : sequence of float, optional
         One positive sample spacing per spatial axis for ``"distance"``.
     cycles : bool
-        Also compute representative cycles, in ``Result.cycles``.
+        Also compute representative cycles, in ``Result.cycles``. Each is an
+        array with one row per cell.
     by_frame : bool
         Treat axis 0 as time and compute each frame independently.
     threads : int, optional
@@ -64,6 +65,16 @@ def export_csv(path, results):
     """Save every interval of one Result, or of all frames of a movie."""
     results = (results,) if isinstance(results, Result) else results
     _analysis.export_tables(path, [(r, range(len(r.pairs))) for r in results])
+
+
+def export_statistics(path, results):
+    """Save 40 statistics of the finite intervals for each frame and dimension.
+
+    ``results`` is one Result or all frames of a movie. The columns are those of
+    ``cripser.persistence_statistics``, with the number of essential intervals.
+    """
+    results = (results,) if isinstance(results, Result) else results
+    _analysis.export_statistics(path, results)
 
 
 def load_sample(key):

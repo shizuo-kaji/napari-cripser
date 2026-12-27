@@ -1,5 +1,7 @@
 """Panels for a comparison with an earlier run and for a table of all labels."""
 
+from threading import Event
+
 import numpy as np
 from napari.qt.threading import create_worker
 from qtpy.QtCore import QAbstractTableModel, QSignalBlocker, Qt, Signal
@@ -216,6 +218,7 @@ class LabelPanel(QWidget):
         self.table = self.worker = None
         self._source = None
         self._accept = self._blocked = False
+        self._stop = Event()
         panel = QVBoxLayout(self)
         panel.setContentsMargins(0, 0, 0, 0)
         panel.setSpacing(3)
@@ -281,8 +284,8 @@ class LabelPanel(QWidget):
     def reset(self):
         """Discard the table after an edit of the labels."""
         self._accept = False
-        if self.worker is not None:
-            self.worker.quit()
+        # Quitting the napari worker instead would leave the batches running.
+        self._stop.set()
         self._show_table(None)
         self._update_run()
 
@@ -314,7 +317,10 @@ class LabelPanel(QWidget):
             return
         self._show_table(None)
         self._accept = True
-        self.worker = create_worker(iter_labels, *self._source, _ignore_errors=True)
+        self._stop = Event()
+        self.worker = create_worker(
+            iter_labels, *self._source, self._stop.is_set, _ignore_errors=True
+        )
         self.worker.yielded.connect(self._progress)
         self.worker.returned.connect(self._receive)
         self.worker.errored.connect(self._error)

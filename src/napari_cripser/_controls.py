@@ -28,7 +28,12 @@ from ._layers import (
     DEATH_COLOR,
 )
 from ._panels import ComparePanel, LabelPanel
-from ._timeline import Timeline
+from ._timeline import LevelCurve, Timeline
+
+# The number of slider steps between the lowest and the highest threshold.
+LEVEL_STEPS = 1000
+# Enough to see the main features of a noisy image at once.
+LONGEST_PAIRS = 10
 
 
 def _number(x):
@@ -122,6 +127,12 @@ class ExplorerUI(QScrollArea):
         menu = QMenu(self.more)
         self.demo_action = menu.addAction("Try Same Dice")
         self.demo_action.triggered.connect(self._demo)
+        self.statistics_action = menu.addAction("Statistics CSV")
+        self.statistics_action.setToolTip(
+            "Save 40 statistics of the finite intervals for every frame and dimension."
+        )
+        self.statistics_action.triggered.connect(self._save_statistics)
+        menu.setToolTipsVisible(True)
         self.more.setMenu(menu)
         self.more.hide()
         panel.addLayout(_row(self.sources, self.demo, self.more))
@@ -221,12 +232,15 @@ class ExplorerUI(QScrollArea):
         body.addLayout(_row(self.dimension, self.on_plane))
 
         self.roi = _selector()
-        self.roi.setAccessibleName("Rectangle filter from a Shapes layer")
-        self.roi.setToolTip("Keep endpoints inside any rectangle, across all slices.")
+        self.roi.setAccessibleName("Region filter from a Shapes or Labels layer")
+        self.roi.setToolTip(
+            "Keep endpoints inside rectangles, ellipses and polygons of a Shapes layer, or on "
+            "nonzero pixels of a Labels layer. Shapes extend across all slices."
+        )
         self.roi.currentIndexChanged.connect(self._choose_region)
         self.draw_roi = QPushButton("Draw ROI")
         self.draw_roi.setToolTip(
-            "Create an editable Shapes layer and draw one or more rectangles."
+            "Create an editable Shapes layer and draw rectangles, ellipses or polygons."
         )
         self.draw_roi.clicked.connect(self._draw_roi)
         body.addLayout(_row(self.roi, self.draw_roi))
@@ -265,7 +279,24 @@ class ExplorerUI(QScrollArea):
         self.level_edit.setFixedWidth(82)
         self.level_edit.setAccessibleName("Exact filtration threshold")
         self.level_edit.editingFinished.connect(self._level_edited)
-        body.addLayout(_row(QLabel("f ≤ t"), self.threshold, self.level_edit))
+        self.curve = LevelCurve()
+        self.curve.picked.connect(self._level_moved)
+        self.peak = QLabel()
+        self.peak.setToolTip(
+            "Largest number of displayed intervals alive at one position of the slider"
+        )
+        levels = QGridLayout()
+        levels.setHorizontalSpacing(6)
+        levels.setVerticalSpacing(3)
+        rows = (
+            (QLabel("Alive"), self.curve, self.peak),
+            (QLabel("f ≤ t"), self.threshold, self.level_edit),
+        )
+        for i, widgets in enumerate(rows):
+            for j, widget in enumerate(widgets):
+                levels.addWidget(widget, i, j)
+        levels.setColumnStretch(1, 1)
+        body.addLayout(levels)
         self.show_threshold = QCheckBox("Mask")
         self.show_threshold.setChecked(True)
         self.show_threshold.toggled.connect(self._update_level)
@@ -273,9 +304,18 @@ class ExplorerUI(QScrollArea):
         body.addLayout(_row(self.show_threshold, self.scale_text))
         self.marked = _selector()
         self.marked.setAccessibleName("Endpoints shown on the image")
-        self.marked.addItems(["Selected pair", "All filtered pairs", "Filtered pairs alive at t"])
+        self.marked.addItems(
+            [
+                "Selected pair",
+                "All filtered pairs",
+                "Filtered pairs alive at t",
+                f"{LONGEST_PAIRS} longest filtered pairs",
+                "Lifetime map",
+            ]
+        )
         self.marked.setToolTip(
-            "Mark the selected pair alone or together with many smaller endpoints."
+            "Mark the selected pair alone or together with many smaller endpoints, or map "
+            "where the lifetimes of the filtered pairs add up."
         )
         self.marked.currentIndexChanged.connect(self._mark_all)
         body.addLayout(_row(QLabel("Endpoints"), self.marked))
@@ -283,6 +323,28 @@ class ExplorerUI(QScrollArea):
         self.marked_info.setWordWrap(True)
         self.marked_info.hide()
         body.addWidget(self.marked_info)
+        self.map_panel = QWidget()
+        map_line = QHBoxLayout(self.map_panel)
+        map_line.setContentsMargins(0, 0, 0, 0)
+        map_line.addWidget(QLabel("Block"))
+        self.block = QSpinBox()
+        self.block.setRange(0, 9999)
+        self.block.setSpecialValueText("Auto")
+        self.block.setKeyboardTracking(False)
+        self.block.setAccessibleName("Edge length of the blocks of the lifetime map")
+        self.block.setToolTip(
+            "Edge length of the blocks in pixels. Auto depends on the number of intervals."
+        )
+        self.block.valueChanged.connect(self._mark_all)
+        map_line.addWidget(self.block)
+        self.map_info = QLabel()
+        self.map_info.setToolTip(
+            "Components count at their birth pixel, loops and cavities at their death pixel. "
+            "Intervals without a death are left out."
+        )
+        map_line.addWidget(self.map_info, 1)
+        self.map_panel.hide()
+        body.addWidget(self.map_panel)
 
         self.details = QWidget()
         body.addWidget(self.details)

@@ -5,15 +5,25 @@ import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import cached_property
 from math import prod
 
 import cripser
 import numpy as np
 
-# Independent frames computed at once, and the voxels they may hold as float64
-# copies in total. 2**25 voxels take 256 MiB.
-PARALLEL_FRAMES = 4
+# Independent frames computed at once, and the voxels they may hold in total.
+# The computation of 2**25 voxels takes about 1 GiB.
+PARALLEL_FRAMES = 8
 PARALLEL_VOXELS = 2**25
+# A larger volume makes good use of several threads itself.
+SMALL_VOLUME = 2**18
+# An estimate for each voxel of the computation without cycles.
+PH_BYTES = 24
+# Rows of a table converted at once, which bounds the memory of an export.
+EXPORT_ROWS = 2**14
+# The most blocks of a lifetime map, by default in one frame and for all frames.
+MAP_BLOCKS = 2**12
+MOST_BLOCKS = 2**24
 
 
 def validate_image(data):
@@ -33,21 +43,32 @@ def is_lazy(data):
 
 
 def to_filtration(data, mode):
-    """Make one owned float64 buffer for either a full image or a mask plane."""
+    """Return the filtration of a full image or a mask plane with its exact values.
+
+    CubicalRipser reads the common types without a float64 copy. In the mode
+    ``"dark"`` this is the input itself, which must not be written to.
+    """
     validate_image(data)
-    f = np.array(np.asarray(data), dtype=np.float64, order="K", copy=True)
+    f = np.asarray(data)
     lo, hi = float(f.min()), float(f.max())
     if not np.isfinite(lo) or not np.isfinite(hi):
         raise ValueError("Remove NaN and infinite values before computing.")
     if mode == "probability":
         if lo < 0 or hi > 1:
             raise ValueError("Probabilities must be in [0, 1]. Try Bright first.")
-        np.subtract(1.0, f, out=f)
-    elif mode == "bright":
-        np.negative(f, out=f)
-    elif mode != "dark":
+        return np.subtract(1.0, f, dtype=np.float64)
+    if mode == "bright":
+        # float32 holds every integer of up to 16 bits. Subtraction avoids -0.0.
+        exact = np.float32 if np.can_cast(f.dtype, np.float32) else np.float64
+        return np.subtract(0.0, f, dtype=exact)
+    if mode != "dark":
         raise ValueError(f"Unknown filtration mode {mode!r}")
     return f
+
+
+def sublevel(f, level, out=None):
+    """Compare as float64. NumPy would round the level to the type of a float32 image."""
+    return np.less_equal(f, level, out=out, signature="dd->?")
 
 
 def original_level(value, mode):
@@ -55,7 +76,7 @@ def original_level(value, mode):
     if mode == "probability":
         return 1.0 - value
     if mode == "bright":
-        return -value
+        return 0.0 - value
     return value
 
 
@@ -64,6 +85,15 @@ def thread_limit():
     if os.environ.get("CRIPSER_NUM_THREADS"):
         return 0
     return max(1, (os.cpu_count() or 2) - 1)
+
+
+def shared_threads(threads=None):
+    """The number of threads to divide between computations, or 1 if it is unknown."""
+    threads = thread_limit() if threads is None else threads
+    if threads == 0:
+        setting = os.environ.get("CRIPSER_NUM_THREADS", "")
+        threads = int(setting) if setting.isdecimal() else 0
+    return max(1, threads)
 
 
 @dataclass(frozen=True)
@@ -83,14 +113,27 @@ def frame_plan(shape, options):
     if options.representatives:
         # The extra reduction can already dominate the memory of a single frame.
         return 1, threads
-    try:
-        budget = threads or int(os.environ["CRIPSER_NUM_THREADS"])
-    except (KeyError, ValueError):
-        return 1, threads
+    budget = shared_threads(threads)
     # CubicalRipser computes H0 and H1 of a 2D image on two threads in any case.
     needed = 2 if len(spatial) == 2 else 1
-    at_once = min(PARALLEL_FRAMES, budget // needed, count, PARALLEL_VOXELS // prod(spatial))
+    size = prod(spatial)
+    most = PARALLEL_FRAMES if needed == 2 or size <= SMALL_VOLUME else PARALLEL_FRAMES // 2
+    at_once = min(most, budget // needed, count, PARALLEL_VOXELS // size)
     return (at_once, budget // at_once) if at_once > 1 else (1, threads)
+
+
+def block_size(shape, intervals, frames=1, wanted=0):
+    """Choose the edge length of the blocks of a map.
+
+    Zero selects at most as many blocks as there are intervals in a frame.
+    """
+    most = MOST_BLOCKS // frames
+    if not wanted:
+        most = min(most, MAP_BLOCKS, intervals)
+    block = min(max(1, wanted), max(shape))
+    while block < max(shape) and prod(-(-n // block) for n in shape) > most:
+        block += 1
+    return block
 
 
 def validate_spacing(spacing, rank):
@@ -132,6 +175,21 @@ class Result:
         # 2D and 3D use three columns per location. Full 4D uses four.
         start = 7 if len(self.shape) == 4 else 6
         return self.pairs[:, start : start + len(self.shape)]
+
+    @cached_property
+    def order(self):
+        """All rows sorted by birth and death. Equal intervals keep their row order."""
+        return np.lexsort((self.pairs[:, 2], self.pairs[:, 1]))
+
+    def statistics(self):
+        """Summarize the finite intervals of each dimension by 40 numbers.
+
+        The columns are named by ``cripser.PERSISTENCE_STATISTICS``. A dimension
+        without finite intervals has a row of zeros.
+        """
+        return cripser.persistence_statistics(
+            self.pairs, homology_dims=range(len(self.shape)), dtype=np.float64
+        )
 
     def betti(self, level):
         """Count the intervals alive at a filtration level, in each dimension."""
@@ -176,12 +234,37 @@ class Result:
         shortest = np.minimum(distance(self.creators), distance(self.destroyers))
         return rows[np.argsort(shortest, kind="stable")]
 
+    def lifetime_map(self, dimension, rows=None, block=1):
+        """Sum the lifetimes of the finite intervals in blocks of pixels.
+
+        A component counts at the pixel of its birth and any other class at the
+        pixel of its death, which both lie inside. The blocks have ``block``
+        pixels along each axis, or fewer at the end. By default, ``rows`` are all
+        intervals of the dimension.
+        """
+        block = int(block)
+        if block < 1:
+            raise ValueError("A block must have at least one pixel.")
+        rows = self.select(dimension) if rows is None else rows
+        life = self.pairs[rows, 2] - self.pairs[rows, 1]
+        finite = np.isfinite(life)
+        places = (self.creators if dimension == 0 else self.destroyers)[rows][finite]
+        grid = tuple(-(-n // block) for n in self.shape)
+        cells = np.ravel_multi_index(tuple(places.astype(np.intp).T // block), grid)
+        # The same sums as cripser.create_PH_histogram_volume, but without sorting.
+        sums = np.bincount(cells, life[finite], minlength=prod(grid)).reshape(grid)
+        # NumPy returns integers when there is nothing to count.
+        return sums.astype(np.float64, copy=False)
+
     def cycle_rows(self, row):
         """Use the whole diagram: an ROI can hide an equally valid generator."""
         return np.flatnonzero(np.all(self.pairs[:, :3] == self.pairs[row, :3], axis=1))
 
     def export(self, path, rows):
         export_tables(path, [(self, rows)])
+
+
+SOURCE_COLUMNS = ("mode", "construction", "cripser_version", "frame", "label", "spacing")
 
 
 def export_tables(path, tables):
@@ -202,38 +285,55 @@ def export_tables(path, tables):
                 "birth_level",
                 "death_level",
                 *columns,
-                "mode",
-                "construction",
-                "cripser_version",
-                "frame",
-                "label",
-                "spacing",
+                *SOURCE_COLUMNS,
             ]
         )
         for result, rows in tables:
-            creators, destroyers = result.creators, result.destroyers
-            spacing = " ".join(map(str, result.options.spacing or ()))
-            for row in rows:
-                dim, birth, death = result.pairs[row, :3]
-                writer.writerow(
-                    [
-                        int(row),
-                        int(dim),
-                        birth,
-                        death,
-                        death - birth,
-                        original_level(birth, result.mode),
-                        original_level(death, result.mode) if np.isfinite(death) else "",
-                        *map(int, creators[row]),
-                        *map(int, destroyers[row]),
-                        result.mode,
-                        result.construction,
-                        cripser.__version__,
-                        result.frame,
-                        result.options.label,
-                        spacing,
-                    ]
-                )
+            rows = np.fromiter(rows, dtype=np.intp)
+            source = _source(result)
+            for start in range(0, len(rows), EXPORT_ROWS):
+                lines = _pair_lines(result, rows[start : start + EXPORT_ROWS])
+                writer.writerows((*line, *source) for line in lines)
+
+
+def _pair_lines(result, rows):
+    dim, birth, death = result.pairs[rows, :3].T
+    values = [birth, death, death - birth, original_level(birth, result.mode)]
+    level = original_level(death, result.mode).tolist()
+    places = np.hstack((result.creators[rows], result.destroyers[rows])).astype(np.intp)
+    return zip(
+        rows.tolist(),
+        dim.astype(np.intp).tolist(),
+        *(column.tolist() for column in values),
+        (x if finite else "" for x, finite in zip(level, np.isfinite(death), strict=True)),
+        *places.T.tolist(),
+        strict=True,
+    )
+
+
+def _source(result):
+    """The values below the columns mode, construction, ..., spacing."""
+    return [
+        result.mode,
+        result.construction,
+        cripser.__version__,
+        result.frame,
+        result.options.label,
+        " ".join(map(str, result.options.spacing or ())),
+    ]
+
+
+def export_statistics(path, results):
+    """One row per frame and dimension, before any filter of the dock."""
+    names = ["dimension", "essential", *cripser.PERSISTENCE_STATISTICS, *SOURCE_COLUMNS]
+    with open(path, "w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(names)
+        for result in results:
+            dims = result.pairs[np.isinf(result.pairs[:, 2]), 0].astype(np.intp)
+            essential = np.bincount(dims, minlength=len(result.shape))
+            for dim, row in enumerate(result.statistics().tolist()):
+                writer.writerow([dim, essential[dim], *row, *_source(result)])
 
 
 @dataclass(frozen=True)
@@ -247,13 +347,22 @@ class Groups:
 
     @classmethod
     def collect(cls, result, rows):
+        chosen = np.zeros(len(result.pairs), dtype=bool)
+        chosen[rows] = True
+        rows = result.order[chosen[result.order]]
         xy = result.pairs[rows, 1:3]
-        order = np.lexsort((xy[:, 1], xy[:, 0]))
-        xy = xy[order]
         starts = np.flatnonzero(np.any(xy[1:] != xy[:-1], axis=1)) + 1
         if len(rows):
             starts = np.insert(starts, 0, 0)
-        return cls(xy[starts], np.diff(starts, append=len(rows)), rows[order], starts)
+        return cls(xy[starts], np.diff(starts, append=len(rows)), rows, starts)
+
+    def count_alive(self, levels):
+        """Count the intervals with birth <= t < death at increasing levels t."""
+        change = np.zeros(len(levels) + 1)
+        for ends, sign in zip(self.points.T, (1, -1), strict=True):
+            first = np.searchsorted(levels, ends, side="left")
+            change += sign * np.bincount(first, self.counts, minlength=len(change))
+        return np.cumsum(change[:-1]).astype(np.intp)
 
     def members(self, group):
         start = self.starts[group]
@@ -275,7 +384,7 @@ def _analyze_one(data, mode, construction, options, frame):
             empty = np.empty((0, 9))
             return Result(empty, data.shape, mode, construction, 0, 0, options, frame, cycles)
         if mode == "binary":
-            f = (~mask).astype(np.float64)
+            f = ~mask
         else:
             f = field = signed_distance(mask, options.spacing)
     else:
@@ -294,6 +403,9 @@ def _analyze_one(data, mode, construction, options, frame):
         representatives=options.representatives,
     )
     pairs, cycles = output if options.representatives else (output, None)
+    if cycles is not None:
+        # The nested lists take about six times the memory.
+        cycles = [np.array(cycle, dtype=np.int32) for cycle in cycles]
     return Result(pairs, f.shape, mode, construction, low, high, options, frame, cycles, field)
 
 
@@ -313,7 +425,10 @@ def iter_frames(data, mode, construction, options, stopped=lambda: False):
         for i in range(count):
             if stopped():
                 return
-            yield _analyze_one(np.asarray(data[i]), mode, construction, options, i)
+            volume = np.asarray(data[i])
+            if stopped():
+                return
+            yield _analyze_one(volume, mode, construction, options, i)
         return
     pending = deque()
     with ThreadPoolExecutor(at_once, thread_name_prefix="cripser-frame") as pool:

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from napari_cripser._analysis import Options, Result, analyze, signed_distance
-from napari_cripser._geometry import Rectangles, cycle_geometry
+from napari_cripser._geometry import Region, cycle_geometry, parallelogram
 from napari_cripser._samples import cavities, changing_labels
 
 
@@ -84,7 +84,7 @@ def test_different_sections_and_roi_must_match_one_endpoint():
         ]
     )
     r = Result(rows, (2, 5, 10, 10), "dark", "V", 0.0, 1.0)
-    roi = Rectangles([(np.eye(4)[:, 2:] / 3, np.zeros(2))])
+    roi = Region(np.eye(4)[:, 2:], np.zeros(2), [parallelogram(np.zeros(2), 3 * np.eye(2))])
     section = ((0, 0), (1, 3))
     np.testing.assert_array_equal(r.select(1, section=section), [1, 2])
     np.testing.assert_array_equal(r.select(1, section=section, roi=roi), [2])

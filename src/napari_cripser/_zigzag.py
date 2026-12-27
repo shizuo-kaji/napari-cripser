@@ -7,7 +7,7 @@ from math import ceil, floor
 import cripser
 import numpy as np
 
-from ._analysis import original_level, to_filtration, validate_image
+from ._analysis import original_level, sublevel, to_filtration, validate_image
 
 
 def _movie_masks(data, frames, level):
@@ -22,20 +22,18 @@ def _movie_masks(data, frames, level):
     if not np.isfinite(level):
         raise ValueError("Choose a finite threshold.")
 
-    # Allocate one contiguous Boolean sequence. Read and convert one frame at a
-    # time to preserve the exact float64 thresholds used in the diagram.
+    # Allocate one contiguous Boolean sequence and read one frame at a time.
     masks = np.empty(data.shape, dtype=bool)
     for i, (result, mask) in enumerate(zip(frames, masks, strict=True)):
         if not len(result.pairs):
             # A missing label stays absent even at the background level.
             mask.fill(False)
         elif result.mode == "binary":
-            np.not_equal(np.asarray(data[i]), result.options.label, out=mask)
-            np.less_equal(mask, level, out=mask)
+            sublevel(np.asarray(data[i]) != result.options.label, level, out=mask)
         elif result.mode == "distance":
-            np.less_equal(result.field, level, out=mask)
+            sublevel(result.field, level, out=mask)
         else:
-            np.less_equal(to_filtration(data[i], result.mode), level, out=mask)
+            sublevel(to_filtration(data[i], result.mode), level, out=mask)
     return masks
 
 

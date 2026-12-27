@@ -1,5 +1,6 @@
 """Interactive CubicalRipser Explorer dock."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
 from math import prod
@@ -13,20 +14,25 @@ from qtpy.QtCore import QEvent, QSignalBlocker, QTimer
 from qtpy.QtWidgets import QFileDialog
 
 from ._analysis import (
+    PARALLEL_FRAMES,
+    PH_BYTES,
     Groups,
     Options,
     analyze,
+    block_size,
     combine_frames,
+    export_statistics,
     export_tables,
     frame_plan,
     is_lazy,
     iter_frames,
     original_level,
+    shared_threads,
     validate_spacing,
 )
 from ._compare import finite_points
-from ._controls import ExplorerUI, _number, _position
-from ._geometry import Rectangles
+from ._controls import LEVEL_STEPS, LONGEST_PAIRS, ExplorerUI, _number, _position
+from ._geometry import Region
 from ._layers import (
     Overlays,
     _geometry,
@@ -76,11 +82,11 @@ class Explorer(ExplorerUI):
         # Settings by layer, then by filtration mode and time axis.
         self._views = WeakKeyDictionary()
         self._view_key = None
-        self._marked_rows = None
+        self._marked_rows = self._map_key = None
         self._closed = False
         self._images = []
         self.frames = None
-        self.region = None
+        self.region = self._roi = None
         self._regions = []
         self.section = ()
         self._cycle_key = None
@@ -147,32 +153,38 @@ class Explorer(ExplorerUI):
         if resized:
             self._update_regions()
 
-    def _history_position(self):
+    @staticmethod
+    def _history_position(layer):
         # napari 0.10.1 refreshes a Labels layer on undo/redo without emitting
         # a paint event. Only compare history lengths, never copy layer data.
-        return tuple(
-            len(getattr(self.image, key, ())) for key in ("_undo_history", "_redo_history")
-        )
+        return tuple(len(getattr(layer, key, ())) for key in ("_undo_history", "_redo_history"))
 
     def _note_history(self):
         # A finished brush stroke enters the history without another event.
-        self._history = self._history_position()
+        self._history = self._history_position(self.image)
 
     def _check_label_history(self, event=None):
         # A normal change of slice also emits set_data and preserves the history.
-        if self._history_position() != self._history:
+        if self._history_position(self.image) != self._history:
             self._note_history()
             self._data_changed()
 
     def _label_changed(self, event=None):
         self.label_id.setText(str(self.image.selected_label))
 
-    def _update_regions(self):
+    def _update_regions(self, event=None):
+        if event is not None and event.source is self.image:
+            # The input can have new axes, for which _data_changed discards the result.
+            return
         self._regions = [
             s
             for s in self.viewer.layers
-            if isinstance(s, Shapes) and self.image is not None and s.ndim <= self.image.ndim
+            if self.image is not None
+            and s is not self.image
+            and s.ndim <= self.image.ndim
+            and (isinstance(s, Shapes) or (isinstance(s, Labels) and self._is_mask(s)))
         ]
+        self._watch_masks(True)
         with QSignalBlocker(self.roi):
             self.roi.clear()
             self.roi.addItems(["All locations", *(f"ROI · {s.name}" for s in self._regions)])
@@ -181,24 +193,63 @@ class Explorer(ExplorerUI):
         if self.region is not None and self.region not in self._regions:
             self._choose_region()
 
+    @staticmethod
+    def _is_mask(layer):
+        """A region is read at single pixels, which a lazy array may not support."""
+        return not layer.multiscale and not is_lazy(layer.data)
+
+    def _watch_masks(self, enabled):
+        """New data can make any Labels layer suitable or unsuitable as a region."""
+        for layer in self.viewer.layers:
+            if isinstance(layer, Labels):
+                # A repeated connection has no effect.
+                if enabled:
+                    layer.events.data.connect(self._update_regions)
+                else:
+                    layer.events.data.disconnect(self._update_regions)
+
     def _watch_region(self, enabled):
         if self.region is None:
             return
         e = self.region.events
-        for event in (e.data, e.scale, e.translate, e.rotate, e.shear, e.affine):
+        self._region_state = self._state_of(self.region)
+        callbacks = [
+            (event, self._region_changed)
+            for event in (e.data, e.scale, e.translate, e.rotate, e.shear, e.affine)
+        ]
+        callbacks.append((e.set_data, self._check_region))
+        if isinstance(self.region, Labels):
+            callbacks += [
+                (e.paint, self._region_changed),
+                (e.labels_update, self._region_changed),
+            ]
+        for event, callback in callbacks:
             if enabled:
-                event.connect(self._region_changed)
+                event.connect(callback)
             else:
-                event.disconnect(self._region_changed)
+                event.disconnect(callback)
+
+    @classmethod
+    def _state_of(cls, region):
+        """An undone edit and a new type of a shape have no event of their own."""
+        return cls._history_position(region), tuple(getattr(region, "shape_type", ()))
+
+    def _check_region(self, event=None):
+        if self._state_of(self.region) != self._region_state:
+            self._region_changed()
 
     def _region_changed(self, event=None):
-        self._region_timer.start()
+        if self.region is not None:
+            self._region_state = self._state_of(self.region)
+            self._roi = None
+            self._region_timer.start()
 
     def _choose_region(self):
         self._watch_region(False)
         self._region_timer.stop()
         index = self.roi.currentIndex()
         self.region = self._regions[index - 1] if index > 0 else None
+        self._roi = None
         self._watch_region(True)
         self._filter()
 
@@ -218,7 +269,11 @@ class Explorer(ExplorerUI):
 
     def _update_images(self, event=None):
         if event is not None:
-            if event.type == "renamed" or isinstance(getattr(event, "value", None), Shapes):
+            if event.type == "removed" and isinstance(event.value, Labels):
+                event.value.events.data.disconnect(self._update_regions)
+            if event.type == "renamed" or isinstance(
+                getattr(event, "value", None), (Shapes, Labels)
+            ):
                 self._update_regions()
             if event.type in ("inserted", "removed") and (
                 not isinstance(event.value, (Image, Labels))
@@ -245,15 +300,19 @@ class Explorer(ExplorerUI):
             )
         self._images = images
         # Only offer the example prominently before another image is opened.
-        others = any(self._sample_score(i) is None for i in images)
-        self.demo.setVisible(not others)
-        self.more.setVisible(others)
+        self._show_actions()
         with QSignalBlocker(self.sources):
             self.sources.clear()
             self.sources.addItems([layer.name for layer in images] or ["Open an image"])
             self.sources.setCurrentIndex(images.index(preferred) if images else 0)
         if preferred != self.image or not images:
             self._choose_source()
+
+    def _show_actions(self):
+        others = any(self._sample_score(i) is None for i in self._images)
+        self.demo.setVisible(not others)
+        self.more.setVisible(others or self.result is not None)
+        self.statistics_action.setEnabled(self.result is not None)
 
     def _choose_source(self):
         self._watch_image(False)
@@ -366,6 +425,7 @@ class Explorer(ExplorerUI):
         self.diagram.groups = None
         self.filtered = self._cycle_key = None
         self.timeline.set_dimension((), 0)
+        self.timeline.set_reference((), 0)
         self.barcode.reset()
         self.betti.clear()
         self.interval.clear()
@@ -374,8 +434,9 @@ class Explorer(ExplorerUI):
             self.cycle_model.reset(None, ())
         self.results.hide()
         self.movie.hide()
-        self._marked_rows = None
+        self._marked_rows = self._map_key = self._roi = self._filters = None
         self.marked_info.hide()
+        self.map_panel.hide()
         self.overlays.clear()
         self.compare.release()
         self.summary.setVisible(isinstance(self.image, Labels))
@@ -384,6 +445,7 @@ class Explorer(ExplorerUI):
             rank = self.image.ndim - int(self._by_frame)
             self.construction.setItemText(0, f"V · {2 * rank} neighbors")
             self.construction.setItemText(1, f"T · {3**rank - 1} neighbors")
+        self._show_actions()
         self._ready()
 
     @property
@@ -461,13 +523,13 @@ class Explorer(ExplorerUI):
             score = self._sample_score(self.image)
             if score is not None:
                 size += f" · Dice {score:.4f} at p ≥ 0.5"
-            distance = self.mode.currentData() == "distance"
-            if opts.by_frame and not distance:
-                # Only the frames computed at once are copied. All fields are kept.
+            # The distance fields of all frames are kept as float64.
+            need = 8 * voxels if self.mode.currentData() == "distance" else 0
+            if opts.by_frame:
                 voxels = voxels // data.shape[0] * frame_plan(data.shape, opts)[0]
-            if voxels * 8 >= 64 * 2**20:
-                need = "distance field + working memory" if distance else "input copy + PH memory"
-                size += f" · {voxels * 8 / 2**20:.0f} MiB {need}"
+            need += PH_BYTES * voxels
+            if need >= 192 * 2**20:
+                size += f" · needs about {need / 2**20:,.0f} MiB"
             if opts.representatives:
                 size += " · Cycles need extra memory. Start small."
             self.info.setText(size)
@@ -550,6 +612,7 @@ class Explorer(ExplorerUI):
             self.dimension.setCurrentIndex(min(view.dimension, len(result.shape) - 1))
             self.on_plane.setChecked(view.on_plane)
         self.compare.add(self._run_name(), self.frames or (result,))
+        self._show_actions()
         self._show_dimension(view.minimum)
 
     def _run_name(self):
@@ -638,7 +701,7 @@ class Explorer(ExplorerUI):
                 self.results.hide()
                 self.movie.hide()
                 self.overlays.clear()
-                self._marked_rows = None
+                self._marked_rows = self._map_key = None
                 self._ready()
                 return
             if t != self.result.frame or self.movie.isHidden():
@@ -673,26 +736,33 @@ class Explorer(ExplorerUI):
     def _filter(self):
         if self.result is None or self.results.isHidden():
             return
-        roi = None
         self.roi_info.setVisible(self.region is not None)
         if self.region is not None:
-            roi = Rectangles.from_layer(self.image, self.region)
-            n = len(roi.maps)
-            self.roi_info.setText(
-                f"{n} rectangle{'s' if n != 1 else ''} · projected through slices"
-                if roi.maps
-                else "Draw a rectangle in the selected Shapes layer."
-            )
+            # A hidden layer does not even announce that its data was set.
+            self._check_region()
+            if self._roi is None:
+                self._roi = Region.from_layer(self.image, self.region)
+            n = len(self._roi.areas)
+            text = f"{n} shape{'s' if n != 1 else ''} · projected through slices"
+            if isinstance(self.region, Labels):
+                text = "Nonzero pixels of this Labels layer"
+                if self.region.ndim < self.image.ndim:
+                    text += " · projected through slices"
+            elif not n:
+                text = "Draw a rectangle, an ellipse or a polygon in this Shapes layer."
+            self.roi_info.setText(text)
         filters = (
             self.dimension.currentIndex(),
             self.min_life,
             self.section if self.on_plane.isChecked() else (),
-            roi,
+            self._roi,
         )
         rows = self.result.select(*filters)
+        self._filters = filters
         self.filtered = rows
         self.groups = Groups.collect(self.result, rows)
         reference = self.compare.at(self.result.frame)
+        others = None
         if reference is None:
             self.diagram.plot_groups(self.groups, self.result.low, self.result.high)
             self.compare.set_points(None, None)
@@ -703,16 +773,19 @@ class Explorer(ExplorerUI):
                 reference_rows = placed.select(*filters)
             else:
                 reference_rows = reference.select(*filters[:2])
+            others = Groups.collect(reference, reference_rows)
             self.diagram.plot_groups(
                 self.groups,
                 self.result.low,
                 self.result.high,
-                Groups.collect(reference, reference_rows).points,
+                others.points,
                 (reference.low, reference.high),
             )
             self.compare.set_points(
                 finite_points(self.result, rows), finite_points(reference, reference_rows)
             )
+        self.curve.set_groups(self._level_at(np.arange(LEVEL_STEPS + 1)), self.groups, others)
+        self.peak.setText(f"max {max(self.curve.counts):,}")
         self.save.setEnabled(bool(len(rows)))
         if len(rows):
             match = np.flatnonzero(self.groups.rows == self.row) if self.row is not None else []
@@ -731,6 +804,7 @@ class Explorer(ExplorerUI):
             self.overlays.mark(self.image, self.result, None)
             self.overlays.hide_cycle()
         self._set_level(self.level)
+        self._mark_all()
 
     def _pick(self, group, preserve=False):
         self.group = group
@@ -784,6 +858,9 @@ class Explorer(ExplorerUI):
             self.result.in_layer(self.result.destroyers[self.row]),
         )
 
+    def _spatial(self, section):
+        return tuple((i, j) for i, j in section if self.frames is None or i != 0)
+
     def _jump(self, which):
         move_to(self.viewer, self.image, self._endpoints[which])
 
@@ -803,7 +880,7 @@ class Explorer(ExplorerUI):
         tied = has_cycles and len(self.cycle_model.rows) > 1
         show = has_cycles and self.show_cycle.isChecked()
         independent = show and tied
-        spatial = tuple((i, j) for i, j in self.section if self.frames is None or i != 0)
+        spatial = self._spatial(self.section)
         if has_cycles:
             set_visible(self.overlays.markers, not independent)
         for widget in (self.candidates, self.previous, self.next):
@@ -843,11 +920,15 @@ class Explorer(ExplorerUI):
         self.cycle_info.setText(" ".join(notes))
         self.cycle_info.setVisible(bool(notes))
 
+    def _level_at(self, position):
+        """The threshold at one or many positions of the slider."""
+        lo, hi = self.result.low, self.result.high
+        t = lo + (hi - lo) * (position / LEVEL_STEPS)
+        return np.where(position < LEVEL_STEPS, t, hi)
+
     def _level_moved(self, value):
         if self.result is not None:
-            lo, hi = self.result.low, self.result.high
-            t = lo + (hi - lo) * (value / 1000) if value < 1000 else hi
-            self._set_level(t)
+            self._set_level(float(self._level_at(value)))
 
     def _level_edited(self):
         if self.result is None:
@@ -864,8 +945,9 @@ class Explorer(ExplorerUI):
         with QSignalBlocker(self.threshold):
             self.threshold.setEnabled(hi != lo)
             self.threshold.setValue(
-                round(1000 * (self.level - lo) / (hi - lo)) if hi != lo else 0
+                round(LEVEL_STEPS * (self.level - lo) / (hi - lo)) if hi != lo else 0
             )
+        self.curve.at(self.threshold.value())
         self.level_edit.setText(_number(self.level))
         self.level_edit.setToolTip(repr(self.level))
         self._update_level()
@@ -886,18 +968,23 @@ class Explorer(ExplorerUI):
         self.scale_text.setToolTip(f"Input threshold {level!r} · Filtration t = {self.level!r}")
         self._update_mask()
         self._highlight()
-        self._mark_all()
+        if self.marked.currentIndex() == 2:
+            self._mark_all()
 
     def _mark_all(self, choice=None):
         """Mark many endpoints at once, only when the set of pairs has changed."""
         if self.result is None or self.filtered is None:
             return
+        self._show_map(self.marked.currentIndex() == 4)
         rows = self.filtered[:0]
         if self.marked.currentIndex() == 1:
             rows = self.filtered
         elif self.marked.currentIndex() == 2:
             birth, death = self.result.pairs[self.filtered, 1:3].T
             rows = self.filtered[(birth <= self.level) & (self.level < death)]
+        elif self.marked.currentIndex() == 3:
+            birth, death = self.result.pairs[self.filtered, 1:3].T
+            rows = self.filtered[np.argsort(birth - death, kind="stable")[:LONGEST_PAIRS]]
         frame = self.result.frame
         if (
             self._marked_rows is not None
@@ -909,6 +996,39 @@ class Explorer(ExplorerUI):
         shown = self.overlays.mark_all(self.image, self.result, rows)
         self.marked_info.setText(f"Marking the {shown:,} longest of {len(rows):,} pairs.")
         self.marked_info.setVisible(shown < len(rows))
+
+    def _show_map(self, enabled):
+        """Map all frames of a movie together, which gives them one color scale."""
+        self.map_panel.setVisible(enabled)
+        if not enabled:
+            set_visible(self.overlays.map, False)
+            self._map_key = None
+            return
+        frames = self.frames or (self.result,)
+        dim, minimum, section, roi = self._filters
+        filters = dim, minimum, self._spatial(section), roi
+        key = (*filters, self.block.value())
+        if key == self._map_key:
+            return
+        self._map_key = key
+        # The size does not depend on the filters, so that it stays the same with them.
+        total = sum(np.count_nonzero(r.pairs[:, 0] == dim) for r in frames)
+        block = block_size(self.result.shape, total // len(frames), len(frames), key[-1])
+
+        def add(result):
+            rows = self.filtered if result is self.result else result.select(*filters)
+            return result.lifetime_map(dim, rows, block)
+
+        with ThreadPoolExecutor(min(PARALLEL_FRAMES, shared_threads())) as pool:
+            maps = list(pool.map(add, frames))
+        blocks = (block,) * len(self.result.shape)
+        sums = maps[0] if self.frames is None else np.stack(maps)
+        self.overlays.show_map(self.image, sums, blocks if self.frames is None else (1, *blocks))
+        size = f"{block} pixel{'s' if block != 1 else ''}"
+        peak = sums.max()
+        self.map_info.setText(
+            f"{size} · largest sum {_number(peak)}" if peak > 0 else "No finite intervals"
+        )
 
     def _mark_bar(self, endpoints):
         self.overlays.mark_bar(self.image, endpoints)
@@ -970,6 +1090,19 @@ class Explorer(ExplorerUI):
             )
             self.interval.setToolTip(f"Row {self.row} in the full persistence table")
 
+    def _save_statistics(self):
+        results = self.frames or (self.result,)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export statistics", "statistics.csv", "CSV files (*.csv)"
+        )
+        if path and self.result is not None:
+            try:
+                export_statistics(path, results)
+                n = len(results) * len(self.result.shape)
+                self.info.setText(f"Saved {n:,} rows of statistics.")
+            except OSError as exc:
+                self.info.setText(str(exc))
+
     def _save(self, all_frames=False):
         title = "Export all frames" if all_frames else "Export filtered intervals"
         path, _ = QFileDialog.getSaveFileName(self, title, "intervals.csv", "CSV files (*.csv)")
@@ -999,6 +1132,7 @@ class Explorer(ExplorerUI):
         self._listen(False)
         self._watch_image(False)
         self._watch_region(False)
+        self._watch_masks(False)
         self.region = None
         self._regions.clear()
         self._invalidate()

@@ -5,8 +5,9 @@ from math import prod
 import numpy as np
 from napari.layers import Image, Points, Vectors
 from napari.utils.colormaps import Colormap
+from napari.utils.transforms import Affine
 
-from ._analysis import is_lazy, to_filtration, validate_image
+from ._analysis import is_lazy, sublevel, to_filtration, validate_image
 from ._geometry import cycle_geometry
 
 BIRTH_COLOR = "#31d9c4"
@@ -19,6 +20,10 @@ LAZY_VOXELS = 2**29
 MASK_COLORS = Colormap(
     colors=[[0, 0, 0, 0], [0.13, 0.54, 0.99, 1]],
     name="cripser_foreground",
+)
+MAP_COLORS = Colormap(
+    colors=[[1, 0.2, 0.3, 0], [1, 0.2, 0.3, 0.75], [1, 0.85, 0.8, 1]],
+    name="cripser_lifetimes",
 )
 
 
@@ -110,13 +115,35 @@ class _CycleVectors(_CycleGrid, Vectors):
     _type_string = "vectors"
 
 
+class _Blocks(Image):
+    """Sums over blocks of pixels, which can reach beyond the end of the image.
+
+    The sliders and the initial zoom of the viewer still follow the image.
+    """
+
+    _type_string = "image"
+
+    def _edges(self, margin):
+        shape, block = (np.asarray(self.metadata[key]) for key in ("grid_shape", "block"))
+        pixels = np.stack((np.zeros(len(shape)) - margin, shape - 1 + margin))
+        return (pixels - (block - 1) / 2) / block
+
+    @property
+    def _extent_data(self):
+        return self._edges(0)
+
+    @property
+    def _extent_data_augmented(self):
+        return self._edges(0.5)
+
+
 class Overlays:
     """Manage generated layers separately from user images and rectangles."""
 
     def __init__(self, viewer):
         self.viewer = viewer
         self.markers = None
-        self.mask = None
+        self.mask = self.map = None
         self.wire = self.vertices = None
         self.births = self.deaths = self.bar = None
         self._plane = (None, None, None)
@@ -125,6 +152,7 @@ class Overlays:
         for layer in (
             self.markers,
             self.mask,
+            self.map,
             self.wire,
             self.vertices,
             self.births,
@@ -133,7 +161,7 @@ class Overlays:
         ):
             if layer is not None and layer in self.viewer.layers:
                 self.viewer.layers.remove(layer)
-        self.markers = self.mask = self.wire = self.vertices = None
+        self.markers = self.mask = self.map = self.wire = self.vertices = None
         self.births = self.deaths = self.bar = None
         self._plane = (None, None, None)
 
@@ -142,6 +170,15 @@ class Overlays:
         self.viewer.add_layer(layer)
         if active is not None and active in self.viewer.layers:
             self.viewer.layers.selection.active = active
+
+    def _add_below(self, layer, *others):
+        """Add an area below the given layers and all endpoints and cycles."""
+        self._add(layer)
+        layers = self.viewer.layers
+        lines = self.markers, self.wire, self.vertices, self.births, self.deaths, self.bar
+        places = [layers.index(other) for other in (*others, *lines) if other in layers]
+        if places:
+            layers.move(layers.index(layer), min(places))
 
     def mark(self, image, result, row):
         if row is None:
@@ -295,7 +332,7 @@ class Overlays:
         if f is None:
             set_visible(self.mask, False)
             return
-        mask = (f <= level).astype(np.uint8)
+        mask = sublevel(f, level).astype(np.uint8)
 
         if self.mask is None or self.mask not in self.viewer.layers:
             geometry = _geometry(image)
@@ -310,15 +347,41 @@ class Overlays:
                 metadata={"cripser_mask": True},
                 **geometry,
             )
-            self._add(self.mask)
-            if self.markers is not None and self.markers in self.viewer.layers:
-                layers = self.viewer.layers
-                layers.move(layers.index(self.mask), layers.index(self.markers))
+            self._add_below(self.mask, self.map)
         else:
             if not np.array_equal(self.mask.translate, translate):
                 self.mask.translate = translate
             self.mask.data = mask
             set_visible(self.mask, True)
+
+    def show_map(self, image, sums, block):
+        """Place each block on the center of its pixels, ``block`` along each axis."""
+        peak = float(sums.max())
+        if self.map in self.viewer.layers:
+            if np.array_equal(self.map.metadata["block"], block):
+                self.map.data = sums
+                if peak > 0:
+                    # Smaller limits alone would keep the wide range of their slider.
+                    self.map.contrast_limits_range = self.map.contrast_limits = (0, peak)
+                set_visible(self.map, peak > 0)
+                return
+            self.viewer.layers.remove(self.map)
+        if not peak > 0:
+            return
+        geometry = _geometry(image)
+        to_parent = Affine(**{k: geometry[k] for k in ("scale", "translate", "rotate", "shear")})
+        geometry["scale"] = np.multiply(image.scale, block)
+        geometry["translate"] = to_parent((np.asarray(block) - 1) / 2)
+        self.map = _Blocks(
+            sums,
+            name="PH · Lifetime map",
+            colormap=MAP_COLORS,
+            contrast_limits=(0, peak),
+            rgb=False,
+            metadata={"cripser_mask": True, "grid_shape": image.data.shape, "block": block},
+            **geometry,
+        )
+        self._add_below(self.map)
 
     def hide_cycle(self):
         for layer in (self.wire, self.vertices):

@@ -15,11 +15,17 @@ requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: napari",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Visualization",
 ]
 dependencies = [
-    "cripser>=0.1.0",
+    "cripser>=0.1.1",
     "matplotlib>=3.8",
     "napari>=0.10.1",
     "numpy>=1.25",
@@ -35,7 +41,9 @@ test = ["pytest>=8", "pytest-qt>=4.4"]
 napari-cripser = "napari_cripser:napari.yaml"
 
 [project.urls]
-Documentation = "https://github.com/shizuo-kaji/napari-cripser#readme"
+# The napari hub links the website only if this label is in lower case.
+homepage = "https://shizuo-kaji.github.io/napari-cripser/"
+Documentation = "https://shizuo-kaji.github.io/napari-cripser/manual.html"
 Repository = "https://github.com/shizuo-kaji/napari-cripser"
 Issues = "https://github.com/shizuo-kaji/napari-cripser/issues"
 CubicalRipser = "https://shizuo-kaji.github.io/CubicalRipser/"

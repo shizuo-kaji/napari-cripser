@@ -1,7 +1,11 @@
 """Betti numbers of all labels, against a direct count and in the dock."""
 
 import csv
+import gc
+import time
+import weakref
 from threading import Event
+from threading import enumerate as enumerate_threads
 
 import numpy as np
 import pytest
@@ -58,6 +62,226 @@ def test_large_ids_give_the_same_table(shape, monkeypatch):
         for name, column in expected.columns.items():
             np.testing.assert_array_equal(table.columns[name], column)
         np.testing.assert_array_equal(table.points, expected.points)
+
+
+@pytest.mark.parametrize("construction", ["V", "T"])
+@pytest.mark.parametrize("shape", [(60, 70), (14, 15, 16), (5, 6, 7, 8)])
+def test_stacked_labels_match_single_labels(construction, shape, monkeypatch):
+    # Labels of very different sizes, some of them touching or inside others.
+    rng = np.random.default_rng(29)
+    labels = np.zeros(shape, dtype=np.int32)
+    for i in range(1, 40):
+        corner = [rng.integers(0, n) for n in shape]
+        box = tuple(slice(c, c + rng.integers(1, n)) for c, n in zip(corner, shape, strict=True))
+        labels[box][rng.random(labels[box].shape) < 0.8] = i
+    monkeypatch.setattr(_labels, "BATCH_VOXELS", 4000)
+    monkeypatch.setattr(_labels, "BATCH_LENGTH", 50)
+    found = _labels._find_labels(labels)
+    batches = list(_labels._batches(found))
+    assert sorted(k for batch in batches for k in batch) == list(range(len(found)))
+    assert 1 < len(batches) < len(found)
+    table = summarize_labels(labels, construction)
+    betti = np.stack([table.columns[f"betti_{d}"] for d in range(len(shape))], axis=1)
+    for i, label in enumerate(table.columns["label"]):
+        whole = analyze(labels, "binary", construction, Options(label=int(label)))
+        np.testing.assert_array_equal(betti[i], whole.betti(0))
+        assert labels[tuple(table.points[i])] == label
+
+
+def test_large_labels_run_alone_on_all_threads(monkeypatch):
+    monkeypatch.setenv("CRIPSER_NUM_THREADS", "4")
+    monkeypatch.setattr(_labels, "BATCH_VOXELS", 60)
+    monkeypatch.setattr(_labels, "LARGE_LABEL", 200)
+    labels = np.zeros((60, 20), dtype=np.uint8)
+    labels[:20], labels[20:40] = 1, 2
+    labels[5, 5] = 0
+    labels[42:45, 2:5], labels[50:55, 2:9] = 3, 4
+    count, used, active = _labels._count_batch, [], []
+
+    def counted(volume, found, construction, threads):
+        used.append(([label for label, _ in found], threads))
+        active.append(1)
+        if threads != 1:
+            assert len(active) == 1
+        try:
+            return count(volume, found, construction, threads)
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(_labels, "_count_batch", counted)
+    table = summarize_labels(labels)
+    assert table.columns["label"].tolist() == [1, 2, 3, 4]
+    assert table.columns["betti_1"].tolist() == [1, 0, 0, 0]
+    # With 0, CubicalRipser follows the variable set above.
+    assert sorted(used) == [([1], 0), ([2], 0), ([3], 1), ([4], 1)]
+
+
+def test_many_small_labels_respect_the_axis_limit():
+    # A single stack of these labels would be longer than CubicalRipser allows.
+    labels = np.arange(1, 40**3 + 1, dtype=np.int32).reshape(40, 40, 40)
+    table = summarize_labels(labels)
+    assert len(table) == 40**3 and np.all(table.columns["betti_0"] == 1)
+    assert not table.columns["betti_1"].any() and not table.columns["betti_2"].any()
+
+
+@pytest.mark.parametrize("construction", ["V", "T"])
+@pytest.mark.parametrize("shape", [(32760, 2, 2), (32760, 1, 1, 1), (2, 32760)])
+def test_label_as_long_as_the_axis_limit(shape, construction):
+    table = summarize_labels(np.ones(shape, dtype=np.uint8), construction)
+    betti = [table.columns[f"betti_{i}"].tolist() for i in range(len(shape))]
+    assert betti == [[1], *([0] for _ in shape[1:])]
+
+
+def test_stacks_stay_within_the_limits():
+    # The size of the stack with the wide label exceeds the range of int32.
+    labels = np.zeros((2, 140000), dtype=np.uint16)
+    labels[0, :8000] = np.arange(1, 8001)
+    labels[1] = 8001
+    found = _labels._find_labels(labels)
+    batches = list(_labels._batches(found))
+    assert sorted(k for batch in batches for k in batch) == list(range(8001))
+    for batch in batches:
+        boxes = [[s.stop - s.start for s in found[k][1]] for k in batch]
+        length = sum(rows + 1 for rows, _ in boxes)
+        assert len(batch) == 1 or length <= _labels.BATCH_LENGTH
+        assert len(batch) == 1 or length * max(w for _, w in boxes) <= _labels.BATCH_VOXELS
+
+
+@pytest.mark.parametrize("shape, most", [((40, 40), 2), ((40, 40, 1), 4)])
+def test_batches_share_the_threads(shape, most, monkeypatch):
+    monkeypatch.setenv("CRIPSER_NUM_THREADS", "4")
+    pools = []
+
+    class Pool(_labels.ThreadPoolExecutor):
+        def __init__(self, workers, **kwargs):
+            pools.append(workers)
+            super().__init__(workers, **kwargs)
+
+    monkeypatch.setattr(_labels, "ThreadPoolExecutor", Pool)
+    summarize_labels(np.ones(shape, dtype=np.uint8))
+    # A 2D computation takes two threads in any case.
+    assert pools == [most]
+
+
+def test_stopped_count_starts_no_further_batch(monkeypatch):
+    monkeypatch.setenv("CRIPSER_NUM_THREADS", "1")
+    monkeypatch.setattr(_labels, "BATCH_VOXELS", 1)
+    seconds = iter(range(1000))
+    monkeypatch.setattr(_labels, "perf_counter", lambda: next(seconds))
+    counted, first, resume = [], Event(), Event()
+    count = _labels._count_batch
+
+    def slow(volume, labels, *args):
+        counted.append(labels)
+        if len(counted) == 2:
+            first.set()
+            assert resume.wait(10)
+        return count(volume, labels, *args)
+
+    monkeypatch.setattr(_labels, "_count_batch", slow)
+    steps = iter_labels(np.arange(1, 65, dtype=np.uint8).reshape(8, 8))
+    assert next(steps)[1] == 0 and next(steps)[1] == 1
+    assert first.wait(10)
+    resume.set()
+    steps.close()
+    assert 2 <= len(counted) < 64
+
+
+def test_stop_reaches_the_queue_of_the_other_threads(monkeypatch):
+    monkeypatch.setenv("CRIPSER_NUM_THREADS", "4")
+    monkeypatch.setattr(_labels, "BATCH_VOXELS", 1)
+    stop, second = Event(), Event()
+    late, count = [], _labels._count_batch
+
+    def slow(volume, labels, *args):
+        late.append(stop.is_set())
+        if labels[0][0] == 1:
+            # The other thread takes batches from the queue in the meantime.
+            assert second.wait(10)
+            stop.set()
+            time.sleep(0.1)
+        else:
+            second.set()
+        return count(volume, labels, *args)
+
+    monkeypatch.setattr(_labels, "_count_batch", slow)
+    steps = iter_labels(np.arange(1, 251, dtype=np.uint8).reshape(10, 25), stopped=stop.is_set)
+    with pytest.raises(StopIteration) as ended:
+        while True:
+            next(steps)
+    # One batch can pass the check just before the stop.
+    assert ended.value.value is None and sum(late) <= 1
+
+
+@pytest.mark.parametrize("setting, threads", [("0", 0), ("auto", 0), ("6", 0), ("", 12)])
+def test_large_labels_keep_the_thread_setting(setting, threads, monkeypatch):
+    monkeypatch.setattr("os.cpu_count", lambda: 13)
+    monkeypatch.setenv("CRIPSER_NUM_THREADS", setting)
+    monkeypatch.setattr(_labels, "LARGE_LABEL", 10)
+    used, count = [], _labels._count_batch
+
+    def counted(volume, labels, construction, threads):
+        used.append(threads)
+        return count(volume, labels, construction, 1)
+
+    monkeypatch.setattr(_labels, "_count_batch", counted)
+    summarize_labels(np.ones((9, 9), dtype=np.uint8))
+    # CubicalRipser reads the variable itself when it receives 0.
+    assert used == [threads]
+
+
+@pytest.mark.parametrize("limit", [10, 2**20])
+def test_movie_releases_the_previous_frame(limit, monkeypatch):
+    class Movie:
+        shape, dtype = (3, 9, 9), np.dtype(np.uint8)
+
+        def __getitem__(self, i):
+            frame = np.full((9, 9), i == 0, dtype=np.uint8)
+            frames.append(weakref.ref(frame))
+            return frame
+
+    frames, alive, find = [], [], _labels._find_labels
+
+    def seen(volume):
+        gc.collect()
+        alive.append(sum(frame() is not None for frame in frames))
+        return find(volume)
+
+    monkeypatch.setattr(_labels, "LARGE_LABEL", limit)
+    monkeypatch.setattr(_labels, "_find_labels", seen)
+    assert len(summarize_labels(Movie(), by_frame=True)) == 1
+    assert alive == [1, 1, 1]
+
+
+def test_stop_ends_the_batches_with_the_worker(dock, qtbot, monkeypatch):
+    monkeypatch.setenv("CRIPSER_NUM_THREADS", "1")
+    monkeypatch.setattr(_labels, "BATCH_VOXELS", 1)
+    counted, started, resume = [], Event(), Event()
+    count = _labels._count_batch
+
+    def slow(volume, labels, *args):
+        counted.append(labels)
+        started.set()
+        assert resume.wait(10)
+        return count(volume, labels, *args)
+
+    monkeypatch.setattr(_labels, "_count_batch", slow)
+    dock.viewer.add_labels(np.arange(1, 65, dtype=np.uint8).reshape(8, 8))
+    dock.summary.run.click()
+    assert started.wait(10)
+    dock.summary.run.click()
+    assert dock.summary.run.text() == "Stopping…"
+    resume.set()
+    qtbot.waitUntil(lambda: dock.summary.worker is None, timeout=10000)
+    finished = len(counted)
+    assert finished < 64 and dock.summary.table is None
+    names = [thread.name for thread in enumerate_threads()]
+    assert not any(name.startswith("cripser-label") for name in names)
+    qtbot.wait(50)
+    assert len(counted) == finished
+    # The next count is not affected.
+    _count(dock, qtbot)
+    assert len(dock.summary.table) == 64
 
 
 def test_movie_without_labels_can_stop(monkeypatch):
@@ -174,7 +398,7 @@ def test_memory_note_counts_the_frames_in_progress(dock, monkeypatch):
     dock.viewer.dims.set_point(0, 0)
     dock.viewer.add_image(da.zeros((9, 2048, 2048), chunks=(1, 2048, 2048)))
     dock.scope.setCurrentIndex(1)
-    assert "128 MiB input copy" in dock.info.text()
+    assert "about 384 MiB" in dock.info.text()
 
 
 def test_one_computation_at_a_time(dock, qtbot, monkeypatch):
@@ -229,8 +453,8 @@ def test_stop_counting(dock, qtbot, monkeypatch):
     dock.viewer.add_labels(np.ones((8, 8), dtype=np.uint8))
     panel = dock.summary
 
-    def endless(*args):
-        while True:
+    def endless(data, construction, by_frame, stopped):
+        while not stopped():
             yield 0, 1
 
     monkeypatch.setattr(_panels, "iter_labels", endless)

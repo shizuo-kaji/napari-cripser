@@ -106,11 +106,25 @@ def test_stop_starts_no_further_frame(movie, threads, last):
     assert done.value.value is None and lazy.reads == list(range(last + 1))
 
 
+@pytest.mark.parametrize("threads", [1, 8])
+def test_stop_during_a_read_discards_the_frame(movie, threads, monkeypatch):
+    stop = threading.Event()
+
+    class Stopping(LazyMovie):
+        def __getitem__(self, key):
+            stop.set()
+            return super().__getitem__(key)
+
+    monkeypatch.setattr(_analysis, "_analyze_one", lambda *args: pytest.fail("Computed a frame"))
+    options = Options(by_frame=True, threads=threads)
+    assert not list(iter_frames(Stopping(movie), "dark", "V", options, stop.is_set))
+
+
 def test_error_in_one_frame_stops_the_others(movie):
     movie[2, 0, 0] = np.nan
     lazy = LazyMovie(movie)
     with pytest.raises(ValueError, match="NaN"):
-        analyze(lazy, "dark", "V", Options(by_frame=True))
+        analyze(lazy, "dark", "V", Options(by_frame=True, threads=8))
     assert 8 not in lazy.reads
 
 
@@ -119,10 +133,12 @@ def test_frame_plan_respects_threads_and_memory(monkeypatch):
     monkeypatch.delenv("CRIPSER_NUM_THREADS", raising=False)
     options = Options(by_frame=True)
     plane = (20, 512, 512)
-    assert frame_plan(plane, options) == (4, 3)
+    assert frame_plan(plane, options) == (6, 2)
     assert frame_plan((2, 512, 512), options) == (2, 6)
     assert frame_plan((20, 256, 256, 256), options) == (2, 6)
     assert frame_plan((20, 512, 512, 512), options) == (1, 12)
+    assert frame_plan((20, 64, 64, 64), options) == (8, 1)
+    assert frame_plan((20, 96, 96, 96), options) == (4, 3)
     assert frame_plan(plane, Options(by_frame=True, representatives=True)) == (1, 12)
     # A 2D frame takes two threads in any case.
     assert frame_plan(plane, Options(by_frame=True, threads=4)) == (2, 2)

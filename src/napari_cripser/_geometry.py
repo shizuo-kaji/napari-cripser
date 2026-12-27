@@ -1,43 +1,95 @@
-"""Geometry of rectangular endpoint queries and cubical cycle cells."""
+"""Geometry of regions for endpoint queries and of cubical cycle cells."""
 
 from dataclasses import dataclass
 from itertools import product
 
 import numpy as np
+from matplotlib.path import Path
 
 
-@dataclass
-class Rectangles:
-    """Map image indices into the unit squares of a napari Shapes layer."""
+def parallelogram(corner, edges, ellipse=False):
+    """Test points against a rectangle or the ellipse in it. The boundary counts."""
+    inverse = np.linalg.pinv(edges)
 
-    maps: list
+    def area(points):
+        uv = (points - corner) @ inverse
+        if ellipse:
+            return np.sum((2 * uv - 1) ** 2, axis=1) <= 1 + 1e-7
+        return np.all((uv >= -1e-7) & (uv <= 1 + 1e-7), axis=1)
+
+    return area
+
+
+def _polygon(vertices):
+    """Test points against a polygon in its plane, or return None if it has no area."""
+    center = vertices.mean(axis=0)
+    _, sizes, directions = np.linalg.svd(vertices - center, full_matrices=False)
+    if len(sizes) < 2 or sizes[1] <= 1e-6 * sizes[0]:
+        return None
+    plane = directions[:2].T
+    corners = (vertices - center) @ plane
+    outline = Path(np.vstack((corners, corners[:1])), closed=True)
+    width = 1e-7 * sizes[0]
+
+    def area(points):
+        flat = (points - center) @ plane
+        # The boundary counts. The sign that adds it depends on the orientation.
+        return outline.contains_points(flat, radius=width) | outline.contains_points(
+            flat, radius=-width
+        )
+
+    return area
+
+
+def _nonzero(labels):
+    """Test points against the nonzero pixels of a segmentation."""
+
+    def area(points):
+        # np.rint would round halves to even numbers and favor every other pixel.
+        index = np.floor(points + 0.5).astype(np.intp)
+        inside = np.all((index >= 0) & (index < labels.shape), axis=1)
+        inside[inside] = labels[tuple(index[inside].T)] != 0
+        return inside
+
+    return area
+
+
+@dataclass(eq=False)
+class Region:
+    """A union of areas in the data coordinates of a Shapes or Labels layer.
+
+    An area extends along the axes that it does not use.
+    """
+
+    linear: np.ndarray
+    origin: np.ndarray
+    areas: list
 
     @classmethod
-    def from_layer(cls, image, shapes):
+    def from_layer(cls, image, layer):
         # Both layers can have their own origin, scale and affine. Sample the
         # affine map only at a basis, then apply it to all endpoints in NumPy.
         basis = np.vstack([np.zeros(image.ndim), np.eye(image.ndim)])
-        mapped = np.array([shapes.world_to_data(image.data_to_world(p)) for p in basis])
+        mapped = np.array([layer.world_to_data(image.data_to_world(p)) for p in basis])
         origin = mapped[0]
-        linear = mapped[1:] - origin
-        maps = []
-        for kind, vertices in zip(shapes.shape_type, shapes.data, strict=True):
-            if kind != "rectangle":
-                continue
+        areas = []
+        if not hasattr(layer, "shape_type"):
+            return cls(mapped[1:] - origin, origin, [_nonzero(layer.data)])
+        for kind, vertices in zip(layer.shape_type, layer.data, strict=True):
             vertices = np.asarray(vertices, dtype=float)
-            edges = vertices[[1, 3]] - vertices[0]
-            if np.linalg.matrix_rank(edges) < 2:
-                continue
-            inv = np.linalg.pinv(edges)
-            maps.append((linear @ inv, (origin - vertices[0]) @ inv))
-        return cls(maps)
+            if kind in ("rectangle", "ellipse"):
+                edges = vertices[[1, 3]] - vertices[0]
+                if np.linalg.matrix_rank(edges) == 2:
+                    areas.append(parallelogram(vertices[0], edges, kind == "ellipse"))
+            elif kind == "polygon" and (area := _polygon(vertices)) is not None:
+                areas.append(area)
+        return cls(mapped[1:] - origin, origin, areas)
 
     def contains(self, points):
-        # The rectangle extends along omitted axes. Boundary pixels count.
+        points = points @ self.linear + self.origin
         hit = np.zeros(len(points), dtype=bool)
-        for transform, offset in self.maps:
-            uv = points @ transform + offset
-            hit |= np.all((uv >= -1e-7) & (uv <= 1 + 1e-7), axis=1)
+        for area in self.areas:
+            hit |= area(points)
         return hit
 
 

@@ -6,22 +6,25 @@ diagrams with [CubicalRipser](https://shizuo-kaji.github.io/CubicalRipser/)
 and links each point to the pixels or voxels where the corresponding
 component, loop or cavity appears and disappears. Representative cycles can be
 displayed on the image, intervals can be filtered by location, and results can
-be compared with earlier ones. For segmentations, the plugin lists the Betti
-numbers of all labels. Movies can be summarized with zigzag barcodes. The same
-computations are available [from Python](#use-from-python).
+be compared with earlier ones. A curve above the threshold slider shows how many
+intervals are alive at each threshold. For segmentations, the plugin lists the
+Betti numbers of all labels. Movies can be summarized with zigzag barcodes. The
+same computations are available [from Python](#use-from-python).
 
 ![Retinal vessel mask with a representative cycle drawn in yellow, computed with diagonal connectivity.](docs/retina.png)
 
 The figure shows a loop in a retinal vessel mask that is present only when
 diagonal neighbors are connected. A [short tutorial](docs/real-image.md)
 examines this example, and a [60-second video](docs/retina.mp4) shows the same
-steps.
+steps. The [website](https://shizuo-kaji.github.io/napari-cripser/) contains an
+interactive diagram of the same image.
 
 ## Installation
 
-The plugin requires Python 3.11 or later, napari and one Qt binding. In a new
-environment, first install `"napari[pyqt6]"` or `"napari[pyside6]"` with pip.
-Then, from a clone of this repository, run
+The plugin requires Python 3.11 or later, napari and one Qt binding. It uses
+CubicalRipser 0.1.1 or later, which pip installs with it. In a new environment,
+first install `"napari[pyqt6]"` or `"napari[pyside6]"` with pip. Then, from a clone
+of this repository, run
 
 ```sh
 python -X utf8 -m pip install .
@@ -109,14 +112,21 @@ asks for another ID.
   When several pairs share a point, those nearest to the current slice are
   listed first. **Go** moves the hidden axes to an endpoint. Signed offsets
   from the current slice are given in slider order. The **Endpoints** selector
-  adds smaller marks for all filtered pairs, or for those alive at the
-  threshold. The selected pair keeps its larger marks. Beyond 10,000 pairs, only
-  the longest intervals are marked.
+  adds smaller marks for all filtered pairs, for those alive at the threshold, or
+  for the 10 longest ones. The selected pair keeps its larger marks. Beyond
+  10,000 pairs, only the longest intervals are marked, and a
+  [lifetime map](#map-the-lifetimes) gives a better overview.
 * **Threshold.** Intervals with `birth ≤ t < death` are colored teal, and the
   region `f ≤ t` is shown in blue. **Set t** uses the exact endpoint value,
   including when the displayed number is rounded. The mask is drawn on one
   plane of an axis-aligned 2D view. For signed distance, this plane is a slice
   of the field computed on the entire spatial grid.
+* **Alive.** The curve above the slider shows how many of the intervals in the
+  diagram are alive at each of its 1,001 positions. Clicking it sets the
+  threshold. Without filters, the curve gives the Betti number. A long flat part
+  suggests a range of thresholds with a stable topology, which helps to choose
+  one for a segmentation. Intervals shorter than one step of the slider can be
+  missing. With a minimum lifetime, short intervals caused by noise are left out.
 * **Time series.** The graph shows the number of living intervals of the
   selected dimension in each frame at the current threshold, before the
   location and lifetime filters. The count below the diagram includes these
@@ -173,11 +183,12 @@ do not affect the time bars.
 Results are numbered in the order of computation. After a second one, the
 **Compare** selector lists the earlier results that have the same number of
 spatial dimensions. The chosen result is the reference. Its diagram is drawn as
-white diamonds, and the Betti numbers of both results at the threshold are shown
-below. This allows a comparison of two layers, such as a prediction and its
-ground truth, or of a mask before and after an edit. In time mode, the reference
-is taken from the same frame, and its counts appear as a dashed line in the
-graph. A single image can serve as the reference for all frames of a movie.
+white diamonds, its living intervals are a dashed line in the **Alive** curve,
+and the Betti numbers of both results at the threshold are shown below. This
+allows a comparison of two layers, such as a prediction and its ground truth, or
+of a mask before and after an edit. In time mode, the reference is taken from the
+same frame, and its counts appear as a dashed line in the graph. A single image
+can serve as the reference for all frames of a movie.
 
 ![Two probability maps with equal Dice scores. The white diamond is the longer interval of the reference.](docs/compare.png)
 
@@ -205,20 +216,56 @@ then gives its diagram. The table is cleared when the labels are edited.
 
 ### Filter by location
 
-**Draw ROI** creates a Shapes layer in a 2D view, on which a rectangle can be
-dragged. An existing **Shapes** layer can also be selected. An interval is kept
-when either endpoint lies in one of the rectangles, including the boundary.
-Rectangles extend through slices and frames along the omitted axes. Other
-shapes are ignored. **Endpoint on slice** requires an endpoint on the current
-section. When both filters are active, the same endpoint must satisfy both.
-**All locations** removes the rectangle filter. The drawings remain in the
-viewer after the dock is closed.
+**Draw ROI** creates a Shapes layer in a 2D view, on which rectangles, ellipses
+and polygons can be drawn. An existing **Shapes** layer can also be selected. An
+interval is kept when either endpoint lies in one of the shapes or on its
+boundary. Shapes extend through slices and frames along the omitted axes. Lines
+and paths are ignored.
+
+A **Labels** layer other than the input can be selected in the same list. Its
+nonzero pixels form the region, for example a painted area or the mask of an
+organ or a cell. With as many axes as the input, the region can differ between
+slices and frames. The filter follows later edits of the layer. Lazy and
+multiscale Labels layers are not listed.
+
+**Endpoint on slice** requires an endpoint on the current section. When both
+filters are active, the same endpoint must satisfy both. **All locations** removes
+the region filter. The drawings remain in the viewer after the dock is closed.
 
 The filter does not recompute the diagram, which still describes the full image
-or frame. Since only endpoints are tested, a loop may cross the rectangle while
+or frame. Since only endpoints are tested, a loop may cross the region while
 both of its endpoints lie outside.
 
 ![Two loops with equal lifetime. A rectangle selects the endpoint pair on the left.](docs/explorer.png)
+
+### Map the lifetimes
+
+A large or noisy image can have too many intervals to inspect one by one.
+**Endpoints → Lifetime map** shows where they are concentrated. The map divides
+the image into blocks of equal size and colors each by the total lifetime of the
+filtered intervals located in it. A component is located at the pixel of its
+birth and any other class at the pixel of its death. For components, for loops
+in 2D and for cavities in 3D, this pixel has the extreme value inside the
+structure. Intervals without a death have no finite lifetime and are left out,
+such as the component of H₀ that is born first.
+
+![Retinal image with red blocks, which are more frequent along the dark vessels.](docs/map.png)
+
+The figure shows the dark components in the contrast image of the retinal
+sample. The vessel mask covers 9% of the image and contains 36% of the total
+lifetime.
+
+**Block** sets the edge length of the blocks in pixels. By default, there are at
+most as many blocks as intervals, and at most 4,096 in an image or frame. The
+largest sum is shown beside **Block** and has the brightest color. When the layer
+**PH · Lifetime map** is selected, napari displays the sum below the cursor in its
+status bar. Many short intervals can add up to a large sum, and a minimum
+lifetime removes them. The threshold has no effect on the map.
+
+The map of a volume extends over all slices. It can also be displayed in 3D,
+where napari interpolates between the blocks by default. In time mode, all
+frames share the same colors. The last block along an axis can be incomplete and
+then reaches beyond the image.
 
 ### Representative cycles
 
@@ -252,6 +299,13 @@ blank input level. Birth and death are filtration values, and the `*_level`
 columns give the corresponding values on the input scale for images. Exports
 from Labels layers include the chosen ID and any explicit spacing.
 
+**More → Statistics CSV** saves one row per dimension, and per frame for a movie,
+for use in statistics or machine learning. Each row contains the number of
+essential intervals and the 40 columns of
+[`cripser.persistence_statistics`](https://shizuo-kaji.github.io/CubicalRipser/analysis.html#which-vectorization)
+for the finite intervals, such as their number, total lifetime and entropy. The
+filters of the dock do not apply.
+
 **Bars CSV** saves the zigzag bars of the selected dimension in the row order of
 `compute_zigzag`. The file contains both endpoint positions, the anchors of the
 creating and destroying cells, the connection and the threshold. An anchor is
@@ -275,6 +329,7 @@ labels = nc.load_sample("changing-labels")["Changing labels"]
 frames = nc.analyze(labels, "distance", "T", label=1, by_frame=True)
 print([int(r.betti(0)[1]) for r in frames])  # [0, 1, 2, 3, 2, 1, 0]
 nc.export_csv("intervals.csv", frames)
+nc.export_statistics("statistics.csv", frames)
 
 bars = nc.zigzag(labels, frames, level=0, connect="union")
 table = nc.summarize_labels(labels, "T", by_frame=True)
@@ -284,28 +339,45 @@ table.export("labels.csv")
 The modes are `"dark"`, `"bright"` and `"probability"` for images, and
 `"binary"` and `"distance"` for a label. A `Result` has the interval table
 `pairs`, the coordinates `creators` and `destroyers`, and the methods
-`select(dimension, minimum)` and `betti(level)`. The docstrings describe the
-remaining parameters.
+`select(dimension, minimum)`, `betti(level)`, `statistics()` and
+`lifetime_map(dimension, block=8)`. The docstrings describe the remaining
+parameters.
+
+The table `pairs` has the format of `cripser.compute_ph`. The
+[vectorizations and plots](https://shizuo-kaji.github.io/CubicalRipser/analysis.html)
+of CubicalRipser can therefore be applied to it.
+
+```python
+import cripser
+import napari_cripser as nc
+
+image = nc.load_sample("real-vessels")["Retina contrast"]
+result = nc.analyze(image, "dark", "V")
+curves = cripser.betti_curve(result.pairs, homology_dims=(0, 1), n_bins=64)
+longest = cripser.select_pairs(result.pairs, dim=1, top=5)
+```
 
 ## Resource use
 
-The computation needs a float64 copy of the input, together with memory for the
-reduction and the interval table. For a 512³ volume, the copy alone takes
-1 GiB. Up to four movie frames are computed at once, as long as their copies
-take no more than 256 MiB in total. Larger frames, and all runs with cycles, are
-processed one at a time. Result tables, requested cycles and signed distance
-fields are kept in memory for interactive use. Distance transforms need
-additional temporary arrays. Cycles need an extra reduction and can take
-considerably more memory, so the option is cleared whenever another input is
-selected. Zigzag allocates a Boolean mask for the whole movie in addition to the
-memory for its reduction. For noisy volumes in particular, a small or cropped
-movie is a suitable starting point.
+CubicalRipser reads the common integer types and float32 without a float64 copy of
+the input. The computation takes about 24 bytes for each pixel or voxel,
+which is 3 GiB for a 512³ volume, and more for noisy images. The dock shows this
+estimate for large inputs. Up to eight 2D or small 3D movie frames, or four
+larger volumes, are computed at once, as long as they have no more than 2²⁵
+pixels or voxels in total. Larger frames, and all runs with cycles, are processed
+one at a time. Result tables, requested cycles and signed distance fields are
+kept in memory for interactive use. Distance transforms need additional temporary
+arrays. Cycles need an extra reduction and can take considerably more memory, so
+the option is cleared whenever another input is selected. Zigzag allocates a
+Boolean mask for the whole movie in addition to the memory for its reduction. For
+noisy volumes in particular, a small or cropped movie is a suitable starting
+point.
 
 The number of threads follows `CRIPSER_NUM_THREADS` when it is set. Otherwise
 the plugin requests one fewer than the logical CPU count, with a minimum of
-one. Frames computed at once share these threads. CubicalRipser uses two threads
-for a 2D image even when one is requested. The dock runs one PH, zigzag or label
-computation at a time.
+one. Frames computed at once share these threads, and so do the labels of a
+count. CubicalRipser uses two threads for a 2D image even when one is requested.
+The dock runs one PH, zigzag or label computation at a time.
 
 **Stop** ends a movie run after the frames in progress and discards the
 incomplete series. Changing the input or closing the dock also discards pending
@@ -327,8 +399,18 @@ The tests cover the installed plugin, the samples, Qt workers, numerical
 agreement with CubicalRipser, cycle sections, layer transforms and CSV output.
 On headless Linux with OpenGL, use `xvfb-run -a python -X utf8 -m pytest -q`.
 
-The [release checklist](docs/release.md) describes a private installation trial
-and the steps for a first public release.
+## Citation
+
+If the plugin contributes to a publication, please cite the paper on CubicalRipser.
+
+```bibtex
+@misc{2005.12692,
+  author = {Shizuo Kaji and Takeki Sudo and Kazushi Ahara},
+  title = {Cubical Ripser: Software for computing persistent homology of image and volume data},
+  year = {2020},
+  eprint = {arXiv:2005.12692}
+}
+```
 
 ## License
 

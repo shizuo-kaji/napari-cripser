@@ -45,7 +45,7 @@ jobs:
           - os: ubuntu-latest
             python: "3.11"
             qt: pyside6
-            pins: "napari==0.10.1 cripser==0.1.0"
+            pins: "napari==0.10.1 cripser==0.1.1"
           - os: macos-latest
             python: "3.12"
             qt: pyqt6
@@ -57,6 +57,8 @@ jobs:
       NAPARI_ENSURE_PLUGIN_MAIN_THREAD: "1"
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
